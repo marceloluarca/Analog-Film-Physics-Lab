@@ -11,7 +11,8 @@ Physically based analog-film emulation for phone RAW photos. The goal is a singl
 | Project plan | v3.1 in [`docs/plans/`](docs/plans/analog_film_physics_lab_plan_3.txt) (v1 and v2 kept for history) |
 | M1 prototype (`filmlab/`) | DNG metadata, per-site fractional black level, GainMap lens shading, FP32 Malvar–He–Cutler demosaic, DNG-spec ForwardMatrix → linear Rec.2020, gamut compression, lens warp. Validated only on two Pixel 6a daylight DNGs |
 | Halation (`filmlab/halation.py`, M2 in progress) | Linear, energy-normalised, no threshold, radii in mm of film. Mip-pyramid version (the one the phone will run) plus a full-resolution FFT reference. Parameters are **placeholders** until a film stock is chosen (D5) |
-| Film model (H&D curves, dye cross-talk, grain) | Planned (rest of M2, M3) |
+| Sensitometry (`filmlab/sensitometry.py`, `stocks.py`, `pipeline.py`) | Layer exposure matrix, parametric H&D curves baked into 4096-entry LUTs, dye cross-talk in density space, scan inversion with 18% gray neutralisation, sRGB output. Stock profiles for Portra 400-class and CineStill 800T-class are **placeholders, not fitted to datasheets**. Run with `scripts/run_m2_film.py` |
+| Grain | Planned (M3); the deterministic chain treats it as identity |
 | Android / Vulkan engine | Planned (M4 onward) |
 
 Decisions and open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).

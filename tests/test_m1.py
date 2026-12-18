@@ -19,7 +19,7 @@ def test_demosaic_keeps_negative_values():
 
 
 def test_gainmap_constant_and_corner_interp():
-    g = np.array([[1.0, 2.0], [3.0, 4.0]])
+    g = np.array([[1.0, 2.0], [3.0, 4.0]])[:, :, None]
     gm = GainMap(0, 0, 10, 10, 2, 2, (1.0, 1.0), (0.0, 0.0), g)
     out = ingest.apply_gain_maps(np.ones((10, 10), np.float32), type("I", (), {"gain_maps": [gm]})())
     assert abs(out[0, 0] - 1.0) < 1e-6 and abs(out[0, 8] - 1.0 - (8 / 9)) < 1e-5

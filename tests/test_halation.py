@@ -29,10 +29,18 @@ def test_linearity():
 
 def test_mip_close_to_physical_on_point_sources():
     S = _points()
-    Hm = hl.halation_mip(S, SIG, WTS)[0]
     Hp = hl.halation_physical(S, SIG, WTS)
-    # worst case (isolated points): error must stay below 1% of the peak halation value everywhere
-    assert np.abs(Hm - Hp).max() / Hp.max() < 0.01
+    # worst case (isolated 1 px points). Full-resolution start (min_level=0): below 1% of the peak halation value.
+    assert np.abs(hl.halation_mip(S, SIG, WTS, min_level=0)[0] - Hp).max() / Hp.max() < 0.01
+
+
+def test_default_half_resolution_start_meets_the_5_percent_gate_at_real_sigmas():
+    # real-scale sigmas (0.1 mm = 11.2 px on the Pixel): the default min_level=1 (mobile budget) measured 3.7% of peak
+    sig, w = [11.2, 33.6, 70.0], np.array([0.5, 0.3, 0.2])
+    S = np.zeros((1100, 1500), np.float32)
+    S[550, 750] = 1.0
+    Hp = hl.halation_physical(S, sig, w)
+    assert np.abs(hl.halation_mip(S, sig, w)[0] - Hp).max() / Hp.max() < 0.05
 
 
 def test_mip_close_to_physical_on_extended_sources():

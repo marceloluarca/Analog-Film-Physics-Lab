@@ -39,11 +39,13 @@ DNG files and generated reference images are **not** stored in git (see `.gitign
 
 ## Halation design result (M2)
 
-Mip pyramid vs. full-resolution reference, 36 mm virtual frame at 112 px/mm, PSF σ = 0.1 / 0.3 / 1.0 mm: running each Gaussian at the coarsest level where its σ is still ≥ 6 px (levels 0, 2, 4) keeps the worst-case isolated-point error at 0.18% of the peak halation value and the extended-source P99 relative error at 0.25%. A 1.5 px rule (the original v3 plan value) gave up to 9% of peak near sources. Total added energy matches the reference to 0.01%.
+Mip pyramid vs. full-resolution reference, 36 mm virtual frame at 112 px/mm, PSF σ = 0.1 / 0.3 / 1.0 mm. Each Gaussian runs at the coarsest level where its σ, in that level's own pixels, is still ≥ 6 px, but never finer than level 1 (half resolution; levels 1, 2, 4). Error against the exact FFT reference: ≤ 0.04% of peak on extended sources, ≈ 0.26% on foliage-like speckle, 3.7% on an isolated 1 px impulse (plan gate: ≤ 5%). Starting at full resolution (`min_level=0`) cuts the impulse error to 0.18% but costs a ~110-tap blur on every full-resolution pixel, which is too heavy for the Moto's GPU, so it is optional. The original plan rule (σ ≥ 1.5 px) gave up to 9% of peak near sources. Total added energy matches the reference to 0.01%. See D10 in [`docs/DECISIONS.md`](docs/DECISIONS.md).
 
 ## Known limitations of the M1 and M2 prototypes
 
-- Halation strength (`k`), source weights and PSF are placeholders, not fitted to a real film stock.
+- Halation strength (`k`), source weights and PSF are placeholders, not fitted to a real film stock (target stocks: Portra 400-class and CineStill 800T-class, decision D5).
+- The device table in `filmlab/devices.py` only knows the Pixel 6a; for other cameras px/mm falls back to the delivered width with a warning. Add the Moto's profile once its DNG has been inspected.
+- The warp's centre uses `(w-1)` rather than `w`, which may shift the correction by about half a pixel at the edges; not yet checked against the DNG spec.
 - Clipped highlights are not yet extrapolated (the plan's β heuristic is not implemented). The daylight samples have almost none, so this needs the night scenes.
 - Daylight scenes are not a good test of the look: halation mainly shows up as a faint red lift in shadows next to bright sky.
 

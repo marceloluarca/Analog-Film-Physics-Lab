@@ -22,26 +22,60 @@ def _cct_mccamy(xy):
     return -449 * n**3 + 3525 * n**2 - 6823.3 * n + 5520.33
 
 
-def _interp(m1, m2, cct, t1=2856.0, t2=6504.0):
-    cct = np.clip(cct, t1, t2)
-    w = (1 / cct - 1 / t2) / (1 / t1 - 1 / t2)
+# EXIF LightSource code -> correlated colour temperature (K) used for the DNG matrix interpolation
+ILLUMINANT_CCT = {1: 5500.0, 3: 2850.0, 9: 5500.0, 10: 6500.0, 11: 7500.0, 17: 2856.0, 18: 4874.0, 19: 6774.0,
+                  20: 5503.0, 21: 6504.0, 22: 7504.0, 23: 5003.0, 24: 3200.0}
+D50_XYZ = np.array([0.9642, 1.0, 0.8249])
+BRADFORD = np.array([[0.8951, 0.2664, -0.1614], [-0.7502, 1.7135, 0.0367], [0.0389, -0.0685, 1.0296]])
+
+
+def illuminant_ccts(info: DngInfo):
+    """CCTs of matrix sets 1 and 2 from the file's CalibrationIlluminant tags (order preserved, either order is valid)."""
+    t = [ILLUMINANT_CCT.get(c) for c in info.illuminants]
+    if None in t:  # unknown light-source code: assume the usual tungsten-then-daylight pair
+        return 2856.0, 6504.0
+    return float(t[0]), float(t[1])
+
+
+def _interp(m1, m2, cct, t1, t2):
+    """DNG-spec interpolation between matrix set 1 (illuminant CCT t1) and set 2 (t2), weights linear in 1/CCT.
+    Works for either order of t1, t2; CCT is clamped to the range spanned by the two illuminants."""
+    if abs(t1 - t2) < 1.0:
+        return m1
+    cct = np.clip(cct, min(t1, t2), max(t1, t2))
+    w = (1 / cct - 1 / t2) / (1 / t1 - 1 / t2)   # 1 at t1, 0 at t2
     return w * m1 + (1 - w) * m2
 
 
+def bradford_adapt(src_xyz, dst_xyz=D50_XYZ):
+    """Bradford chromatic adaptation matrix taking colours seen under white src_xyz to white dst_xyz."""
+    s, d = BRADFORD @ np.asarray(src_xyz, float), BRADFORD @ np.asarray(dst_xyz, float)
+    return np.linalg.inv(BRADFORD) @ np.diag(d / s) @ BRADFORD
+
+
 def camera_to_xyz_d50(info: DngInfo):
-    """DNG spec: iterate CCT from AsShotNeutral, then XYZ = FM * D * CC^-1 * cam (AnalogBalance = 1 here)."""
+    """DNG spec: iterate CCT from AsShotNeutral, then
+       ForwardMatrix path:  XYZ_D50 = FM * D * CC^-1 * cam   (AnalogBalance = 1 here)
+       ColorMatrix path (files without ForwardMatrix): XYZ = (CC*CM)^-1 * cam, Bradford-adapted to D50.
+    Returns (3x3 matrix, estimated CCT)."""
+    t1, t2 = illuminant_ccts(info)
     cm1, cm2 = info.color_matrix
     cc1, cc2 = info.camera_calibration
-    fm1, fm2 = info.forward_matrix
     neutral = info.as_shot_neutral
     cct = 5000.0
     for _ in range(30):
-        xyz = np.linalg.solve(_interp(cc1, cc2, cct) @ _interp(cm1, cm2, cct), neutral)
+        xyz = np.linalg.solve(_interp(cc1, cc2, cct, t1, t2) @ _interp(cm1, cm2, cct, t1, t2), neutral)
         cct = _cct_mccamy(xyz[:2] / xyz.sum())
-    cc = _interp(cc1, cc2, cct)
-    fm = _interp(fm1, fm2, cct)
-    d = np.diag(1.0 / np.linalg.solve(cc, neutral))
-    return fm @ d @ np.linalg.inv(cc), float(cct)
+    cc = _interp(cc1, cc2, cct, t1, t2)
+    if info.forward_matrix is not None:
+        fm = _interp(info.forward_matrix[0], info.forward_matrix[1], cct, t1, t2)
+        d = np.diag(1.0 / np.linalg.solve(cc, neutral))
+        return fm @ d @ np.linalg.inv(cc), float(cct)
+    cm = _interp(cm1, cm2, cct, t1, t2)
+    to_xyz = np.linalg.inv(cc @ cm)                 # camera -> XYZ under the scene illuminant
+    white = to_xyz @ neutral
+    m = bradford_adapt(white / white[1]) @ to_xyz
+    return m / (m @ neutral)[1], float(cct)         # scale so the neutral has Y = 1, as in the ForwardMatrix path
 
 
 def camera_to_rec2020(rgb_cam: np.ndarray, info: DngInfo, apply_baseline_exposure=True):
@@ -72,18 +106,25 @@ def gamut_compress(rgb: np.ndarray, threshold=0.8, power=1.2):
 
 
 def warp_rectilinear(rgb: np.ndarray, warp: dict):
-    """DNG WarpRectilinear (radial terms; tangential ignored, they are 0 on Pixel). dst -> src mapping, cubic."""
+    """DNG WarpRectilinear, dst -> src mapping, cubic resampling. Radial terms per plane (planes == 3 gives per-channel
+    chromatic-aberration correction; planes == 1 applies the same warp to all channels) plus the tangential terms."""
     h, w, _ = rgb.shape
     cx, cy = warp["center"]
-    kr = warp["kr"][0]
     x0, y0 = cx * (w - 1), cy * (h - 1)
     rmax = np.hypot(max(x0, w - 1 - x0), max(y0, h - 1 - y0))
     yy, xx = np.mgrid[0:h, 0:w].astype(np.float32)
     dx, dy = (xx - x0) / rmax, (yy - y0) / rmax
     r2 = dx * dx + dy * dy
-    f = kr[0] + kr[1] * r2 + kr[2] * r2**2 + kr[3] * r2**3
-    sx, sy = x0 + dx * f * rmax, y0 + dy * f * rmax
     out = np.empty_like(rgb)
+    cache = {}
     for c in range(3):
+        p = min(c, warp["planes"] - 1)
+        if p not in cache:
+            kr, kt = warp["kr"][p], warp["kt"][p]
+            f = kr[0] + kr[1] * r2 + kr[2] * r2**2 + kr[3] * r2**3
+            dxt = kt[0] * 2 * dx * dy + kt[1] * (r2 + 2 * dx * dx)
+            dyt = kt[1] * 2 * dx * dy + kt[0] * (r2 + 2 * dy * dy)
+            cache[p] = (y0 + (dy * f + dyt) * rmax, x0 + (dx * f + dxt) * rmax)
+        sy, sx = cache[p]
         out[..., c] = ndimage.map_coordinates(rgb[..., c], [sy, sx], order=3, mode="nearest")
     return out

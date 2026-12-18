@@ -1,0 +1,226 @@
+# Analog Film Physics Lab: Dual-Device Project Plan (v2)
+
+**Target Repository Reference:** `kjerk/silvergrain` (Physically Based Film Grain Rendering — Newson et al., 2017)  
+**R&D Environment:** Antigravity + Google Colab GPU via `googlecolab/colab-mcp`  
+**Target Devices:**
+1. **Track 1 (Primary):** Google Pixel 6a
+2. **Track 2 (Hardware-Adapted):** Motorola Moto G 5G (2023)
+3. **Future Scaling Horizon:** Flagship-class hardware (e.g., Samsung Galaxy S25 Ultra)
+
+---
+
+## 1. Project Philosophy & Strategy
+
+This project separates **optical/chemical physics research** from **mobile GPU execution tuning**, while avoiding duplicated codebases:
+
+1. **One Shared Ground Truth (Colab CUDA):** All physics stages—standardized linear RAW ingest, isotropic halation scatter, H&D sensitometric density curves, dye-coupler color chemistry, and Monte Carlo silver-halide grain—are first designed, audited, and validated in Python on a Colab NVIDIA GPU. These outputs serve as the dual-stage "Golden Reference" (pre-grain deterministic output + post-grain stochastic output).
+2. **One Parameterized Vulkan Compute Engine:** Rather than maintaining two diverging Android engines, build a single Vulkan 1.1 compute pipeline parameterized by hardware profile (`tile_size`, `precision_mode`, `mc_samples`, `pre_denoise`). Halation runs globally on a low-memory mip pyramid, while density and grain run in small overlapping tiles.
+3. **Track 1 — Pixel 6a First (Decoupled MVP):**
+   - **Phase 2A (Offline DNG Processor):** Validate the Vulkan compute engine against Colab Golden References using captured `.DNG` files before writing any Camera2 capture UI.
+   - **Phase 2B (Integrated Capture):** Add manual Camera2 capture, exposure bracketing, and thermal-paced background queuing once compute parity is proven.
+4. **Track 2 — Moto G 5G (2023) Profile Second:** Deploy the verified Vulkan engine with a constrained hardware profile tuned for 4 GB RAM, Adreno 619 GPU capabilities, and darker single-frame night RAWs.
+5. **Empirical Hardware Scaling Study:** Log runtime, peak RAM, thermals, and split parity metrics across both devices to establish repeatable scaling curves for flagship hardware.
+
+---
+
+## 2. Google Drive Workspace Structure
+
+```text
+Analog-Film-Physics-Lab/
+├── BENCHMARK_LOG.md                   # Cross-device timing, RAM, thermal, and parity logs
+├── plans/
+│   ├── analog_film_physics_lab_plan_1.txt  # Initial draft plan
+│   └── analog_film_physics_lab_plan_2.txt  # Revised master plan (this document)
+├── raw_samples/
+│   ├── pixel_6a/
+│   │   ├── daylight/                  # .DNG files (high-contrast daylight)
+│   │   ├── night_halation/            # .DNG files (streetlights, neon; include 0 EV / -2 EV brackets)
+│   │   ├── skin_indoor/               # .DNG files (skin tones / mixed indoor light)
+│   │   └── calibration/               # .DNG files (neutral gray card / ColorChecker)
+│   └── moto_g_5g_2023/
+│       ├── daylight/
+│       ├── night_halation/
+│       ├── skin_indoor/
+│       └── calibration/
+├── notebooks/
+│   ├── 01_silvergrain_sweep.ipynb     # Stage 1A: silvergrain audit + radius/sigma/N sweeps
+│   └── 02_darkroom_pipeline.ipynb     # Stage 1B: full 4-stage linear RAW -> film pipeline
+└── golden_references/
+    ├── pixel_6a/
+    │   ├── deterministic/             # Pre-grain 16-bit TIFF/PNG (for PSNR / ΔE2000 gates)
+    │   └── final_grained/             # Post-grain 16-bit TIFF/PNG (for PSD / variance gates)
+    └── moto_g_5g_2023/
+        ├── deterministic/
+        └── final_grained/
+```
+
+---
+
+## 3. Target Hardware Comparison Matrix
+
+| Specification | Track 1: Google Pixel 6a | Track 2: Moto G 5G (2023) | Future Scaling Target (S25 Ultra Class) |
+| :--- | :--- | :--- | :--- |
+| **Sensor / RAW Output** | 12.2 MP Sony IMX363 (`4032x3024` DNG) | 48 MP quad-binned to 12.0 MP (`4000x3000` DNG) | High-res / multi-frame RAW DNG |
+| **Manual Night Limits** | Flexible shutter and ISO via Camera2 | Capped at `1/8s` shutter and `ISO 1600` (verify in Phase 0) | Long shutter + high clean ISO |
+| **SoC & GPU** | Google Tensor G1 / ARM Mali-G78 MP20 | Snapdragon 480+ 5G / Adreno 619 (650 MHz) | Flagship Adreno (multi-TFLOPS) |
+| **Compute Throughput** | ~1.94 TFLOPS (FP32) | ~332.8 GFLOPS (FP32) / ~665.6 GFLOPS (FP16*) | 3+ TFLOPS (FP32) / 6+ TFLOPS (FP16) |
+| **Graphics / Compute API** | Vulkan 1.1 / OpenGL ES 3.2 | Vulkan 1.1 / OpenGL ES 3.2 (*verify FP16 ext.) | Vulkan 1.3+ |
+| **System RAM** | 6 GB | 4 GB (shared across OS, camera, GPU) | 12+ GB |
+| **Display Preview** | 1080p OLED (429 ppi) | 720p IPS LCD (270 ppi) | QHD+ OLED (500+ ppi) |
+| **Primary Bottleneck** | Sustained thermal throttling; `lmkd` on large FP32 buffers | 4 GB RAM OOM risk, lower FP32 throughput, darker night RAWs | Thermal headroom at high Monte Carlo `N` |
+
+*\*FP16 acceleration on Adreno 619 is contingent on driver exposure of `VK_KHR_shader_float16_int8` and `VK_KHR_16bit_storage`, verified in Phase 0.*
+
+---
+
+## 4. Phase 0: Pre-Flight Verification & Tooling Setup
+
+### 4.1 Real-World Test Capture (Both Phones)
+Capture matched `.DNG` test sets using Open Camera / stock Pro RAW before writing shaders:
+- **Scene A (Daylight High Contrast):** Harsh sunlight + deep shadows (tests H&D highlight shoulder roll-off and shadow grain behavior).
+- **Scene B (Night Point Lights):** Streetlights, neon signs, car headlights against dark skies. On Pixel 6a, capture both single-frame and a **2-shot bracket (0 EV and -2 EV)** to test true unclipped HDR highlight headroom for halation.
+- **Scene C (Skin Tones / Mixed Indoor Light):** Tests dye-coupler color chemistry and white-balance stability.
+- **Scene D (Color & Neutral Calibration):** Neutral gray card or ColorChecker under daylight to verify that the DNG-to-working-space colorimetric transform aligns both sensors accurately.
+
+### 4.2 Hardware & Driver Capability Checks (Both Phones, Blocking for Track 2)
+Run two diagnostic checks before locking mobile architecture:
+1. **Camera2 API Probe** (especially on Moto G 5G 2023 carrier firmware):
+   - Confirm `REQUEST_AVAILABLE_CAPABILITIES_RAW` is advertised.
+   - Log `SENSOR_INFO_COLOR_FILTER_ARRANGEMENT`, `BLACK_LEVEL_PATTERN`, `LENS_SHADING_MAP` availability, and actual min/max shutter and analog ISO limits.
+2. **Vulkan Hardware Capability Viewer** (on both Pixel 6a and Moto G 5G):
+   - Verify support for `VK_KHR_shader_float16_int8` (`shaderFloat16`) and `VK_KHR_16bit_storage` (`storageBuffer16BitAccess`).
+   - Record `maxComputeWorkGroupInvocations`, `maxComputeSharedMemorySize`, and `maxStorageBufferRange`.
+
+### 4.3 Antigravity + `colab-mcp` Setup (Personal PC)
+Ensure `Python`, `git`, and `uv` (`pip install uv`) are installed, then register the Colab MCP server in Antigravity's MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "colab-mcp": {
+      "command": "uvx",
+      "args": ["git+https://github.com/googlecolab/colab-mcp"],
+      "timeout": 30000
+    }
+  }
+}
+```
+
+Workflow: Open Colab in the browser, attach a GPU runtime, approve the `colab-mcp` connection, and mount Google Drive to `/content/drive/MyDrive/Analog-Film-Physics-Lab`.
+
+---
+
+## 5. Phase 1: Shared Physics Lab in Google Colab
+
+### Stage 1A: `kjerk/silvergrain` Audit & Parameter Exploration (`01_silvergrain_sweep.ipynb`)
+Before treating `kjerk/silvergrain` as a Golden Reference, run a technical audit in Colab:
+1. **Runtime Compatibility:** Verify `kjerk/silvergrain` installation against Colab's active CUDA and `numba-cuda` versions.
+2. **Algorithmic Audit:** Inspect the source implementation to document:
+   - Expected input domain (`[0, 1]` linear transmittance vs. density/gamma-encoded values).
+   - Color handling (independent per-channel RGB grain vs. correlated luminance grain).
+   - Exact PRNG / coordinate hash used inside the Boolean Monte Carlo kernel.
+   - Execution time on `512x512` crops vs. full 12 MP (`4032x3024`) frames.
+3. **Parameter Sweeps:** Sweep `grain_radius`, `grain_sigma`, and `n_monte_carlo` on Pixel 6a and Moto G 5G crops to identify the quality-vs-speed knee via radial Power Spectral Density (PSD) and 100% crop inspection.
+
+### Stage 1B: The 4-Stage Scene-Referred Linear Darkroom Pipeline (`02_darkroom_pipeline.ipynb`)
+Build a modular, deterministic pipeline operating in a standardized linear working color space:
+
+1. **Standardized Linear RAW Ingest & Demosaicing:**
+   - Ingest `.DNG` files via `rawpy` with `no_auto_bright=True`, `gamma=(1, 1)`, `output_bps=16`, and normalize `uint16 / 65535.0` into FP32 `[0.0, 1.0]`.
+   - Apply DNG `BlackLevel`, `AsShotNeutral`, and `ColorMatrix1`/`ColorMatrix2` to transform each camera's sensor RGB into a **common linear working color space (ACEScg or linear Rec.2020)**. Verify alignment using Scene D calibration shots.
+   - **Demosaic Parity Decision:** Select one strategy to guarantee identical inputs between Colab and Android:
+     - *Option A (Recommended):* Cross-compile LibRaw via Android NDK so both Colab (`rawpy`) and Android use the exact same LibRaw demosaic + DNG metadata pipeline.
+     - *Option B:* Implement an identical GPU-friendly demosaicer (Malvar–He–Cutler + DNG `GainMap` vignette correction) in both Python and Vulkan.
+2. **Physical Halation Pass (Isotropic Multi-Scale Mip Scatter):**
+   - Operate in linear working space before the H&D curve.
+   - Avoid hard-threshold bloom cuts; use a smooth highlight roll-in (or HDR bracketed radiance when available) so diffuse white surfaces do not bleed unnaturally while point lights scatter continuously.
+   - Model isotropic radial scatter using a **multi-scale downsampled mip pyramid / weighted sum of 2–3 separable Gaussians** (explicitly avoiding non-separable 2D exponential kernels that produce diamond artifacts).
+   - Weight scatter into Red (primary) and Green (minor warm core bleed) and add back in linear space.
+3. **Sensitometric Density Curve & Color Chemistry (FP32):**
+   - Apply a smooth H&D sensitometric S-curve (toe + linear region + soft highlight shoulder) in FP32 to prevent shadow quantization or banding.
+   - Apply a standardized 3x3 dye-coupler cross-talk matrix in the shared working space, then transform to display/density space (`[0, 1]`).
+   - **Export Golden Reference A (Deterministic):** Save uncompressed 16-bit TIFF/PNG to `golden_references/<device>/deterministic/`.
+4. **Physically Based Grain Synthesis (`silvergrain`):**
+   - Pass the density/tone-mapped `[0, 1]` image into the Boolean-model Monte Carlo renderer (explicitly documenting post-tone-map grain synthesis as a controlled approximation of negative-to-print grain modulation).
+   - **Export Golden Reference B (Final Grained):** Save uncompressed 16-bit TIFF/PNG to `golden_references/<device>/final_grained/`.
+
+---
+
+## 6. Phase 2: Track 1 — Pixel 6a & Unified Parameterized Vulkan Engine
+
+**Objective:** Build a single parameterized Vulkan 1.1 compute engine validated first on Pixel 6a against Colab Golden References, keeping peak memory well below Android's `lmkd` threshold.
+
+### Unified Vulkan Compute Architecture
+Instead of full-frame FP32 ping-pong buffers (~600–800 MB) or large-halo tiled halation (which wastes 60–75% of GPU compute on overlapping borders), split execution into two memory-efficient passes:
+
+1. **Pass A — Global Mip-Pyramid Halation (~20–30 MB total):**
+   - Downsample the linear working-space frame into a 4-level mip pyramid (`1/2`, `1/4`, `1/8`, `1/16` resolution).
+   - Compute isotropic multi-scale radial scatter globally across the small mip levels with zero tile-seam artifacts.
+2. **Pass B — Tiled Density, Color Chemistry & Monte Carlo Grain:**
+   - Process the full 12 MP image in configurable tiles (`1024x1024` default on Pixel 6a; `512x512` on Moto G 5G).
+   - Each tile samples the upsampled global halation map and only requires a tiny border margin (`~3 * grain_radius`, typically `8–16 px`) for seamless grain synthesis.
+   - **Precision Rules:** Retain **FP32** for linear shadow math, H&D log/exp curves, color matrices, and Monte Carlo PRNG/coordinate hashing. Use **FP16** only for bounded storage textures and mip-pyramid blurs where driver support is confirmed and deterministic parity gates pass.
+
+### Phased Delivery (Decoupling Compute from Camera UI)
+- **Phase 2A — Offline `.DNG` Vulkan Processor (MVP):**
+  - Minimal Android harness that loads `.DNG` files from storage, runs the LibRaw/Vulkan pipeline, saves 16-bit/8-bit outputs, and logs per-pass GPU timings and peak native/Vulkan RAM.
+  - **Verification Gate:** Must pass both deterministic (PSNR / $\Delta E_{2000}$) and stochastic (radial PSD / variance-vs-luminance) gates against `golden_references/pixel_6a/` before proceeding.
+- **Phase 2B — Integrated Camera2 Capture & Thermal Queue:**
+  - Add Camera2 `RAW_SENSOR` capture with manual shutter/ISO override and optional 2-shot night exposure bracketing.
+  - Execute development in a serialized WorkManager / foreground-service queue (one shot at a time) with Tensor G1 thermal throttling checks between queued frames.
+
+---
+
+## 7. Phase 3: Track 2 — Motorola Moto G 5G (2023) Hardware Profile
+
+**Objective:** Run the **same Vulkan compute engine** from Phase 2 using a dedicated hardware profile tailored to the Moto G 5G's 4 GB RAM, Adreno 619 GPU, and night exposure ceiling.
+
+### Profile-Specific Adaptations
+1. **Night-RAW Pre-Conditioning (Addressing the `1/8s` / `ISO 1600` Cap):**
+   - Enable an optional linear exposure-lift stage paired with lightweight chroma-only noise suppression *before* halation, preventing isolated shadow hot pixels from triggering false red halation spots.
+2. **Strict Memory Envelope (`512x512` Tiles):**
+   - Set `tile_size = 512` with `8–16 px` grain overlap and global mip halation, capping peak native + Vulkan allocation under **150–200 MB** to avoid background `lmkd` termination on 4 GB RAM.
+3. **Conditional FP16 Acceleration (Adreno 619):**
+   - If Phase 0 confirms `VK_KHR_shader_float16_int8` and `VK_KHR_16bit_storage`, enable FP16 storage/compute for the mip-pyramid halation blur and bounded grain blending passes, while keeping FP32 for H&D curves and PRNG coordinate hashing. If unsupported, fall back cleanly to FP32 tiled execution.
+4. **Adaptive Quality Presets:**
+   - Expose three Monte Carlo sampling tiers—**Fast (Preview)**, **Balanced (Daily Roll)**, and **Max (Archival)**—mapped from Stage 1A's empirical `n_monte_carlo` knee.
+5. **720p Display Grain Loupe:**
+   - Include a 1:1 tap-to-loupe viewer in the preview UI so fine crystal structure and halation roll-off can be inspected on the 270 ppi LCD.
+
+---
+
+## 8. Phase 4: Cross-Device Benchmarking, Quantitative Budgets & Scaling Blueprint
+
+Track every milestone in `BENCHMARK_LOG.md` using a uniform test set (Scene A daylight + Scene B night halation per device).
+
+### Quantitative Target Budgets & Acceptance Gates
+- **Deterministic Parity Gate (Pre-Grain vs. Colab):** PSNR $\ge 45\text{ dB}$ and median $\Delta E_{2000} \le 0.5$ (verifies demosaic, color transform, halation, and H&D curve accuracy).
+- **Stochastic Grain Parity Gate (Post-Grain vs. Colab):** Radially averaged 2D Power Spectral Density (PSD) error within $\pm 5\%$ across spatial frequencies, plus matching local mean/variance vs. luminance curves (replaces pixel-wise SSIM, which is invalid for stochastic grain).
+- **Peak Native + Vulkan RAM:** $\le 200\text{ MB}$ on Moto G 5G; $\le 300\text{ MB}$ on Pixel 6a.
+- **Total Develop Time (Balanced Preset, 12 MP):** Target $\le 5\text{ s}$ on Pixel 6a; $\le 15\text{ s}$ on Moto G 5G (2023).
+
+### Benchmark Matrix
+
+| Metric | Colab CUDA (Ground Truth) | Pixel 6a (Track 1) | Moto G 5G 2023 (Track 2) | Target / Optimization Lever |
+| :--- | :--- | :--- | :--- | :--- |
+| **Total Develop Time (s)** | | | | $\le 5\text{ s}$ (P6a) / $\le 15\text{ s}$ (Moto) |
+| **Demosaic + Ingest Time (ms)** | | | | LibRaw NDK vs. GPU Malvar–He–Cutler |
+| **Halation Mip Pass Time (ms)** | | | | Global 4-level mip pyramid |
+| **Grain Pass Time (ms)** | | | | Impact of Monte Carlo `N` & tile size |
+| **Peak Native + GPU RAM (MB)** | | | | $\le 200\text{ MB}$ (tiled + mip pyramid) |
+| **Battery / Thermal Rise** | N/A | | | Throttling delta across 5 consecutive shots |
+| **Deterministic Parity (PSNR / $\Delta E_{2000}$)** | Baseline ($\infty$ / 0) | | | $\ge 45\text{ dB}$ / $\le 0.5\ \Delta E_{2000}$ |
+| **Grain Parity (Radial PSD / Var-Lum Curve)** | Baseline | | | Within $\pm 5\%$ spectral match + 100% crop |
+
+### Scaling Forward (e.g., Samsung Galaxy S25 Ultra)
+Because both tracks share one parameterized Vulkan engine, scaling to flagship hardware requires only updating the device profile (higher `tile_size`, higher `n_monte_carlo`, higher-resolution multi-frame DNG inputs, and optional spectral halation layers) without rewriting core physics or shader architecture.
+
+---
+
+## 9. Immediate Checklist
+
+1. **Scaffold Workspace:** Create the folder tree in Section 2 and initialize `BENCHMARK_LOG.md`.
+2. **Run Phase 0 Diagnostics:** Run Camera2 API Probe and Vulkan Hardware Capability Viewer on both Pixel 6a and Moto G 5G (2023), logging raw capabilities and FP16 extension support.
+3. **Capture Test DNGs:** Capture Scenes A–D (including a 0 EV / -2 EV night bracket on Pixel 6a) and place them in `raw_samples/`.
+4. **Configure `colab-mcp`:** Add the corrected JSON config from Section 4.3, open a GPU Colab session, and mount Drive.
+5. **Execute Stage 1A:** Build `01_silvergrain_sweep.ipynb` to audit `kjerk/silvergrain` (input space, color handling, CUDA compatibility) and run initial parameter sweeps on Pixel 6a night crops.

@@ -1,0 +1,408 @@
+# Analog Film Physics Lab: Dual-Device Project Plan (v3)
+
+**Supersedes:** `plans/analog_film_physics_lab_plan_2.txt` (v2, Antigravity) and `plans/analog_film_physics_lab_plan_1.txt` (v1)
+**Revision 3.1 (2026-12-18):** adds what was learned from the first two Pixel 6a sample DNGs in `pixel6a_sample/` (§13). Affected sections are marked *[3.1]*.
+**Target Repository Reference:** `kjerk/silvergrain` (Physically Based Film Grain Rendering, Newson et al., 2017)
+**R&D Environment:** Antigravity + Claude Code (coordinated through `harness_changelog.md`) + Google Colab GPU via `googlecolab/colab-mcp`
+**Target Devices:**
+1. **Track 1 (Primary):** Google Pixel 6a (owner's device, always available)
+2. **Track 2 (Hardware-Adapted):** Motorola Moto G 5G (2023) (a friend's device, available only in scheduled test sessions)
+3. **Future Scaling Horizon:** Flagship-class hardware (for example, Samsung Galaxy S25 Ultra)
+
+---
+
+## 0. What Changed in v3 (Review Summary)
+
+v2 fixed real problems in v1: the color space, the tiling waste, the SSIM metric, and the duplicated engines. A second review found the following gaps. Each one is resolved in the section shown.
+
+| # | Gap in v2 | Why it matters | v3 resolution (section) |
+| :--- | :--- | :--- | :--- |
+| 1 | `kjerk/silvergrain` is both the physics oracle and the golden reference | Its PRNG, Poisson sampler and radius distribution probably won't port bit-exactly to Vulkan (float hashes, 64-bit ints). That makes even the "stochastic" gate compare two different algorithms. | Three reference tiers: silvergrain is the oracle, a `filmlab` reference implementation is the golden, and Vulkan is the target. Both golden and Vulkan use one integer-only PRNG (§5, §6). |
+| 2 | Physically sized grains are sub-pixel at 12 MP | A virtual 35 mm frame at 4032 px wide gives about 8.9 µm per pixel. Real silver-halide grains are about 0.2–2 µm, so there are hundreds of grains per pixel per layer. Pixel-wise Boolean Monte Carlo at that density is unlikely to meet ≤5 s or ≤15 s on mobile. | A virtual film format with grain sizes in µm, plus three grain engines: G1 Boolean MC, G2 Boolean grain atlas, G3 calibrated Selwyn/Gaussian. The engine is chosen per preset at decision gate D3 (§5.3, §6.3). |
+| 3 | Grain is applied to the tone-mapped display image | Grain physically lives in each emulsion layer's negative density, with independent realizations per layer. Applying it after tone mapping gives the wrong noise-vs-tone behavior. | Grain moves into the per-layer negative density domain, before the print/scan stage (§5.2). |
+| 4 | "Smooth highlight roll-in" halation | Real halation is linear in exposure, has no threshold, and its source is mostly red-penetrating light. A threshold is an artistic choice, not physics. The threshold also caused v2's "hot pixels make false halos" problem: with linear halation a single hot pixel's energy is spread over thousands of pixels and can't be seen. | Linear, energy-normalized halation in the layer-exposure domain, with PSF radii in film millimetres. A threshold is kept only as an opt-in artistic control (§5.2). |
+| 5 | LibRaw/rawpy settings clip highlights after white balance and ignore DNG GainMap | With default WB, channels pushed past white are clipped to 65535, which throws away the highlight headroom halation needs. LibRaw doesn't apply the DNG `OpcodeList2` GainMap (lens shading), so vignetting goes into the "ground truth". | A shared native ingest library: demosaic with unity WB, apply WB in FP32, apply GainMap on the CFA ourselves, follow the DNG ForwardMatrix path (§5.1). |
+| 6 | Out-of-gamut and negative values are not handled | Camera RGB of saturated neon (Scene B) goes negative in Rec.2020, and `log(negative)` gives NaN inside the H&D curve. | A gamut-compression step plus a positive floor before log exposure, with a NaN/Inf guard test (§5.1, §8). |
+| 7 | No output transform is defined | ΔE2000 and PSNR are undefined until we say which display encoding the outputs are in. | Explicit print/scan stage plus a display output transform (sRGB/Rec.709 or Display P3). Metrics are defined on that encoding (§5.2, §8). |
+| 8 | Memory budget ignores LibRaw and the full-resolution source | The LibRaw `image[4]` buffer alone is about 97 MB. A full-resolution FP32 RGBA frame is about 194 MB. The ≤200 MB Moto budget can't hold with everything resident. | A streaming architecture (memory-mapped linear frame, tile streaming, streamed output) and separate ingest-peak and GPU-peak budgets (§6.1). |
+| 9 | The "golden" halation is a different algorithm from the mobile one | If Colab used a true full-resolution convolution, the deterministic gate would measure the mip approximation, not port correctness. | Separate *algorithmic* references (same mip algorithm, used for the parity gate) and *physical* references (full-resolution convolution, used to measure approximation error) (§5.4). |
+| 10 | Weak or noisy gates | A median ΔE hides local failures such as halos and tile seams. A single-realization PSD of natural scenes is too noisy for ±5%. | P99 ΔE, a bit-exact tile-invariance gate, per-stage checkpoints, and Welch-averaged PSD plus an RMS-granularity curve on synthetic step wedges (§8). |
+| 11 | Transcendental-function drift between CUDA and Vulkan | Vulkan only guarantees a few ULP (or an absolute error bound) for `exp`/`log`/`pow`, and the bounds differ per vendor. | H&D curves and nonlinear transfers ship as LUTs inside a versioned Film Stock Profile, and both sides interpolate them the same way (§5.5). |
+| 12 | Moto night pre-conditioning targets the wrong noise | Hot pixels are single-channel CFA spikes, so a chroma-only denoise after demosaic doesn't remove them. A single 1/8 s frame is also simply underexposed. | CFA-domain hot-pixel rejection on both devices, plus optional aligned burst stacking (N × 1/8 s) for the Moto night profile (§7). |
+| 13 | No version control; code would live on a Google Drive mount | Drive sync can corrupt `.git` directories and makes concurrent edits by two harnesses risky. Notebooks used as source code can't be tested. | Code goes in a git repository on local disk (GitHub private remote, cloned in Colab), with Drive used for data only. The reference pipeline becomes a `filmlab` Python package with tests, and notebooks become thin drivers (§2). |
+| 14 | No milestones, risks, decisions, or licensing review | | Milestones with exit criteria, a risk register, a decision log, and license checks for silvergrain, Newson's code and LibRaw (§9–§11). |
+| 15 *[3.1]* | v2/v3 assumed single-frame Camera2 RAW at 4032×3024 | The real Pixel samples are Google Camera **HDR+ merged** DNGs in a 16:9 crop. They carry a `BaselineExposure` offset, a ×3.2 lens-shading GainMap, a lens-distortion warp, a fractional black level, and Google look-profile tags. | Ingest rules expanded (§5.1), new input-source decision D8 (§10), sample findings (§13). |
+
+---
+
+## 1. Project Philosophy & Strategy
+
+1. **Three-tier references, one source of truth for parameters.**
+   - **Oracle:** `kjerk/silvergrain` (and Newson's published results). It is used only to confirm statistically that our grain model is physically right.
+   - **Golden (algorithmic) reference:** the `filmlab` Python/CuPy package on Colab. It implements *exactly* the algorithms the mobile engine runs (same mip-pyramid halation, same integer PRNG, same LUT interpolation) in FP32. Every parity gate compares against this tier.
+   - **Physical reference:** slow, "true" versions (full-resolution convolution, high-N Boolean Monte Carlo). They measure how much the fast algorithms deviate from physics. They are never used as a parity target.
+   - **Film Stock Profile:** all physics parameters (matrices, H&D LUTs, halation PSF, grain statistics) are exported once from Colab as a versioned, hashed artifact. Android loads it unchanged.
+2. **One parameterized Vulkan 1.1 compute engine** shared by both tracks. It is configured by a **Device Profile** (`tile_size`, `precision_mode`, `grain_engine`, `mc_samples`, `burst_frames`, memory budget).
+3. **Physical units, not pixels.** Halation radii and grain sizes are defined in millimetres/µm on a **virtual film format** (default: 35 mm full frame, 36 × 24 mm) and converted to pixels per device. This keeps the look the same at 4032 px (Pixel), 4000 px (Moto) and on future higher-resolution sensors. *[3.1]* The mm↔px scale comes from the sensor's **full native active-array width** (`active_array_width_px` in the Device Profile; 4032 on Pixel 6a), not from the width of the delivered image. Aspect-ratio crops (16:9, 1:1) then behave like cropped film, and grain and halation keep their size.
+4. **Track 1 first, decoupled:** Phase 2A is an offline `.DNG` processor and Phase 2B is Camera2 capture. Phase 2B starts only after 2A passes its gates.
+5. **Track 2 second:** the same engine with a constrained profile. Test sessions on the friend's phone are batched, so they need one installable diagnostic/capture APK and a written test procedure.
+6. **Empirical scaling study:** runtime, memory, thermals and parity are logged per device so the S25-class extrapolation rests on measured curves.
+
+---
+
+## 2. Repository & Workspace Structure
+
+**Code** lives in a git repository on local disk, for example `C:\dev\analog-film-lab`, pushed to a private GitHub remote. Colab clones it. Don't keep `.git` on the Google Drive mount.
+**Data** (DNGs, golden references, benchmark exports) lives on Google Drive and is mounted in Colab.
+
+```text
+analog-film-lab/                          # git repository (code)
+├── filmlab/                              # Python reference package (golden tier)
+│   ├── ingest/                           # bindings to shared native ingest library
+│   ├── color.py                          # DNG ForwardMatrix -> XYZ -> linear Rec.2020, gamut compression
+│   ├── halation.py                       # mip-pyramid halation (algorithmic) + full-res convolution (physical)
+│   ├── sensitometry.py                   # layer exposure matrix, H&D LUTs, dye cross-talk, print/scan stage
+│   ├── grain/                            # G1 Boolean MC, G2 atlas, G3 Selwyn/Gaussian; shared integer PRNG
+│   ├── output.py                         # display transform + encoding
+│   └── metrics.py                        # PSNR, ΔE2000 (mean/P99), Welch PSD, RMS granularity, seam detector
+├── native/ingest/                        # C++: LibRaw + CFA prep + GainMap + hot-pixel + burst merge (built for Linux x86_64 and Android NDK)
+├── shaders/                              # GLSL compute -> SPIR-V (glslc); one source, specialization constants per profile
+├── android/                              # Phase 2A harness + Phase 2B camera app (one APK with diagnostics mode)
+├── profiles/
+│   ├── film/                             # Film Stock Profiles: *.json + *.lut.bin, content-hashed
+│   └── device/                           # pixel_6a.json, moto_g_5g_2023.json, s25_ultra.json (future)
+├── notebooks/                            # thin drivers only; all logic imported from filmlab/
+│   ├── 01_silvergrain_audit_and_sweep.ipynb
+│   ├── 02_darkroom_pipeline.ipynb
+│   └── 03_grain_engine_selection.ipynb
+├── tests/                                # pytest: unit, invariance (tiling), NaN/Inf, golden regression
+├── docs/
+│   ├── DECISIONS.md                      # decision log (§10)
+│   └── MOTO_TEST_PROCEDURE.md            # step-by-step script for the friend's test sessions
+└── BENCHMARK_LOG.md
+
+G:\My Drive\Analog-Film-Physics-Lab\      # Google Drive (data + plans)
+├── plans/                                # plan_1, plan_2, plan_3 (this document)
+├── harness_changelog.md
+├── raw_samples/<device>/{daylight,night_halation,night_burst,skin_indoor,calibration}/
+├── synthetic_targets/                    # step wedges, point/line sources, slanted edge (generated, see §4.4)
+└── golden_references/<device>/<scene>/<film_profile_hash>/
+    ├── checkpoints/                      # FP32 .exr/.npy per stage: ingest, layer_exposure, halation, density, grain
+    ├── deterministic.tif                 # 16-bit, grain disabled, display-encoded
+    └── final_grained.tif                 # 16-bit, grain enabled, display-encoded
+```
+
+Every golden reference records the git commit, Film Stock Profile hash, Device Profile and seed that produced it.
+
+---
+
+## 3. Target Hardware Comparison Matrix
+
+| Specification | Track 1: Google Pixel 6a | Track 2: Moto G 5G (2023) | Future Scaling Target (S25 Ultra Class) |
+| :--- | :--- | :--- | :--- |
+| **Sensor / RAW Output** | 12.2 MP Sony IMX363 (`4032x3024` DNG at 4:3; `4032x2268` at 16:9). *[3.1]* Google Camera RAW is an HDR+ merged, lossless-JPEG-tiled DNG | 48 MP quad-Bayer, binned 12 MP (`4000x3000`) DNG; standard Bayer CFA expected after binning (verify) | High-res / multi-frame RAW DNG |
+| **Manual Night Limits** | Flexible shutter/ISO via Camera2 (log actual range) | Reported cap `1/8s` / `ISO 1600` (verify in Phase 0) | Long shutter + high clean ISO |
+| **SoC & GPU** | Google Tensor G1 / Arm Mali-G78 MP20 | Snapdragon 480+ / Adreno 619 | Flagship Adreno |
+| **CPU (for LibRaw ingest)** | 2× X1 + 2× A76 + 4× A55 | 2× A76 + 6× A55 | Flagship |
+| **Compute Throughput** | Nominal ~1–2 TFLOPS FP32 (published figures disagree; **measure in Phase 0**), FP16 ~2× | Nominal ~0.33 TFLOPS FP32 / ~0.67 FP16* (**measure**) | 3+ TFLOPS FP32 |
+| **API** | Vulkan 1.1 baseline (1.3 likely on current Android; query) | Vulkan 1.1 (*FP16 extensions to verify) | Vulkan 1.3+ |
+| **Subgroup size** | 16 (Mali, query) | 64/128 (Adreno, query) | Query |
+| **System RAM** | 6 GB | 4 GB (shared across OS, camera, GPU) | 12+ GB |
+| **Display Preview** | 1080p OLED (429 ppi) | 720p IPS LCD (270 ppi) | QHD+ OLED |
+| **Primary Bottleneck** | Sustained thermal throttling; `lmkd` on large buffers | 4 GB RAM, low throughput, underexposed night RAWs, CPU-bound LibRaw | Thermal headroom at G1/high N |
+
+*\*FP16 depends on `VK_KHR_shader_float16_int8` (`shaderFloat16`) and `VK_KHR_16bit_storage` (`storageBuffer16BitAccess`). FP16 can help on Mali-G78 too, so check it on both devices.*
+
+---
+
+## 4. Phase 0: Pre-Flight Verification & Tooling Setup
+
+### 4.1 Real-World Test Capture (Both Phones)
+Shoot on a **tripod** for all Phase 1 reference captures, so brackets and bursts need no alignment while the reference pipeline is being built. Request `STATISTICS_LENS_SHADING_MAP_MODE_ON` so `DngCreator` embeds the GainMap.
+*[3.1]* **Pixel 6a capture settings:** set Google Camera to **4:3** (4032×3024; the first samples are 16:9 at 4032×2268, which is 25% fewer pixels) and keep RAW+JPEG on. For Scenes B, B2 and D, also capture the same framing as a **single-frame Camera2 RAW** (Open Camera, or the Phase 0 APK). That pair shows how much HDR+ merging lowers noise, which decision D8 and the Moto comparison both need.
+- **Scene A, Daylight High Contrast:** H&D shoulder roll-off and shadow grain.
+- **Scene B, Night Point Lights:** streetlights, neon, headlights. Capture a 0 EV / -2 EV / -4 EV bracket on both phones; on the Moto, reach -EV with shutter rather than ISO where the cap allows. Saturated neon is the main out-of-gamut test case.
+- **Scene B2, Night Burst:** 8–16 identical frames at the Moto's `1/8s` / `ISO 1600` cap, and matching frames on Pixel 6a, to evaluate burst stacking (§7).
+- **Scene C, Skin Tones / Mixed Indoor Light:** dye cross-talk and white-balance stability.
+- **Scene D, Calibration:** ColorChecker (preferred) or gray card under daylight and under tungsten, to validate the DNG dual-illuminant interpolation on both sensors.
+- **Scene E, Flat Field:** a uniformly lit white surface, defocused, at several exposures. Used for GainMap validation and noise characterization.
+
+### 4.2 Hardware & Driver Capability Checks (Blocking for Track 2)
+Ship these as a **single diagnostics mode** in the APK so the friend runs one app and sends one JSON file:
+1. **Camera2 probe:** `REQUEST_AVAILABLE_CAPABILITIES_RAW`, `SENSOR_INFO_COLOR_FILTER_ARRANGEMENT`, `BLACK_LEVEL_PATTERN`, `SENSOR_INFO_WHITE_LEVEL`, ForwardMatrix/ColorMatrix/CameraCalibration presence, lens-shading-map availability, real exposure/ISO ranges, and RAW stream sizes (does the Moto offer 12 MP binned RAW and/or a 48 MP quad-Bayer RAW? v3 locks to the binned 12 MP Bayer stream).
+2. **Vulkan probe:** API version, FP16/16-bit storage features, `shaderInt64` (informational only; the PRNG must not need it), subgroup size and operations, `maxComputeWorkGroupInvocations`, `maxComputeSharedMemorySize`, `maxStorageBufferRange`, `timestampComputeAndGraphics` / `timestampPeriod`, and `VK_EXT_memory_budget`.
+3. **Micro-benchmarks:** FP32 and FP16 FMA throughput, memory bandwidth, and one LibRaw AHD + DCB demosaic of a 12 MP DNG on CPU (feeds decision D2).
+4. **Thermal baseline:** `PowerManager.getThermalHeadroom()` at idle and after 60 s of sustained compute.
+
+### 4.3 Tooling Setup
+- Install `uv` with the official installer (or `pip install uv`). Register `colab-mcp` in Antigravity (and in Claude Code, if both harnesses drive Colab):
+
+```json
+{
+  "mcpServers": {
+    "colab-mcp": {
+      "command": "uvx",
+      "args": ["git+https://github.com/googlecolab/colab-mcp"],
+      "timeout": 30000
+    }
+  }
+}
+```
+
+  Check this against the repository README at setup time, because the server's arguments may have changed.
+- Colab workflow: attach a GPU runtime, approve `colab-mcp`, mount Drive at `/content/drive/MyDrive/Analog-Film-Physics-Lab`, `git clone` the code repository, and `pip install -e .`.
+- Android toolchain: Android Studio + NDK, `glslc` (shaderc in the NDK), Vulkan Memory Allocator (VMA), and optionally `vk-bootstrap`.
+- **License review before any code is copied or ported:** `kjerk/silvergrain`, Newson et al.'s reference code, and LibRaw (LGPL-2.1 / CDDL dual license; prefer dynamic linking). Record the results in `docs/DECISIONS.md`.
+
+### 4.4 Synthetic Targets (Generated in Colab, Stored on Drive)
+- **Density step wedge:** 21 uniform patches from D-min to D-max. Used for the grain gates and the RMS-granularity curve.
+- **Point-source and line-source arrays** at several intensities, including values above clip. Used to measure the halation PSF/LSF and energy conservation.
+- **Slanted edge:** demosaic and halation edge behavior.
+- **Tile-seam stress image:** high-frequency content plus point sources placed exactly on tile boundaries for every candidate tile size.
+
+---
+
+## 5. Phase 1: Shared Physics Lab in Google Colab
+
+### 5.1 Stage 1B-α: Standardized Linear Ingest (Shared Native Library)
+The ingest runs in one C++ library, `native/ingest`, compiled for Colab (Linux x86_64, Python bindings via pybind11) **and** for Android (NDK). That makes ingest bit-exact by construction, so it drops out of the parity problem. `rawpy` is kept only as an independent cross-check.
+
+1. **Unpack** with LibRaw. Read the black level, white level, CFA pattern, `AsShotNeutral`, `CalibrationIlluminant1/2`, `ColorMatrix1/2`, `ForwardMatrix1/2`, `CameraCalibration1/2`, and the `OpcodeList2` GainMap.
+2. **CFA prep (integer/FP32, before demosaic):** black-level subtraction, GainMap lens-shading correction (LibRaw doesn't apply DNG opcodes), and hot/dead-pixel rejection (same-color 3×3 median outlier test). On Pixel brackets and bursts, merge **in the CFA domain**: a saturation-weighted linear radiance merge, using tripod frames in Phase 1 and global alignment in Phase 2B.
+3. **Demosaic** with an explicit algorithm (AHD or DCB, settled by decision D2), `user_wb = (1,1,1,1)`, `output_color = raw`, `gamma = (1,1)`, `no_auto_bright = True`, `highlight_mode = 0`, `user_flip = 0`, 16-bit output. With unity WB, no channel is clipped by white balance before demosaic, which keeps headroom up to true sensor saturation.
+4. **White balance and color in FP32:** apply `AsShotNeutral`-derived WB in float, so values above 1.0 survive. Interpolate ForwardMatrix1/2 per the DNG spec (by estimated CCT) to get camera → XYZ (D50 PCS), then Bradford D50→D65, then **linear Rec.2020 (D65)**. This is the working space and it is final (see D1).
+5. **Gamut compression** (smooth compression of out-of-gamut values toward the gamut boundary, as in the ACES Reference Gamut Compression approach) followed by a positive floor (`max(x, 2^-16)`). This is what stops neon from producing negative or NaN log exposures.
+6. **Clip mask:** carry a per-pixel flag for "sensor-saturated in any channel" forward to halation (§5.2). *[3.1]* Compute it on the raw CFA values (`raw ≥ WhiteLevel − 2`) **before** the GainMap. After the GainMap, corner values can legitimately exceed white by up to ×3.2.
+6b. *[3.1]* **DNG details confirmed by the Pixel samples (§13):**
+   - **Fractional, per-CFA black level.** It is stored as rationals (for example 245812/256 = 960.2 DN). Subtract it in FP32 and keep negative values signed until after demosaic. About 0.5–0.9% of red samples fall below black; clamping them to 0 would bias the shadows.
+   - **GainMap headroom.** If LibRaw does the demosaic, feed it the black-subtracted, GainMap-corrected CFA re-encoded as uint16 with a pedestal (to keep negatives) and a raised `user_sat` (≥ 3.2 × white), so LibRaw's scaling doesn't clip the corners. Record the scale factors. If this proves fragile, it is evidence for Option B in D2 (a float demosaic we write ourselves, with LibRaw used only to decode the lossless-JPEG tiles).
+   - **`BaselineExposure`.** HDR+ underexposes on purpose (+0.50 and +0.63 EV on the samples) to protect highlights. Multiply by `2^BaselineExposure` at ingest so the film EI in §5.2.1 means the same thing across files and devices.
+   - **`CameraCalibration1/2`** are far from identity on this unit (diagonals up to 2.83). They don't change neutrals in the ForwardMatrix path, but they shift the CCT estimate by about 150–200 K and change saturated colors. Apply them exactly as the DNG spec says (`FM · D · (AB·CC)⁻¹`).
+   - **`OpcodeList3` WarpRectilinear** (lens distortion, one plane, max shift ~7 px at the corners). Apply it after demosaic and before halation, in the shared native ingest with a deterministic bicubic resample, then apply `DefaultCrop` (8 px border) and `Orientation`.
+   - **Ignore Google's rendering tags** (`ProfileHueSatMap`, `ProfileLookTable`, `ProfileToneCurve`, `ProfileName = Google Embedded Camera Profile`) in the physics path. They are Google's look, not scene colorimetry. Keep them only to render a "what Google would produce" comparison.
+   - **`NoiseProfile`** (per-channel S/O pairs) is present. Use it to drive the optional shadow denoise (§7.1) and to log sensor noise next to film grain.
+7. **Validation:** Scene D patches in both cameras must land within median ΔE2000 ≤ 2.0 of the ColorChecker reference values, and the Pixel/Moto difference must be ≤ 1.5. Scene E corrected flat-field uniformity must be within ±2%.
+
+### 5.2 Stage 1B-β: The Film Model (Ordered Physics Chain)
+Each step operates in the domain where the effect physically happens:
+
+1. **Exposure / film speed:** a scalar exposure (EI) applied to scene-linear Rec.2020.
+2. **Layer exposure matrix:** a 3×3 matrix from working RGB to the R/G/B emulsion-layer exposures. It is fitted to published film spectral-sensitivity curves for the target stock. This is separate from dye cross-talk.
+3. **Halation (layer-exposure domain, linear, no threshold by default):**
+   - Source `S = wᵀ·L`. It is mostly red-penetrating light; the yellow filter layer absorbs blue, so `w_b ≈ 0`.
+   - `H = S ∗ PSF`, where the PSF is a normalized sum of 2–3 Gaussians (∫PSF = 1) with σᵢ in **mm on the virtual format**.
+   - `L_r += k_r·H`, `L_g += k_g·H`, with `k_r ≫ k_g`. Energy is fixed by `k`, independent of resolution.
+   - **Clipped sources:** where the clip mask is set, the true radiance is unknown. Use the bracket radiance when available. Otherwise apply a documented clip-extrapolation heuristic (for example, scale the source by clipped-area-based boost `β`) and expose `β` in the profile. Halation from clipped single frames is a known approximation.
+   - An optional artistic threshold/knee stays available, off by default and outside the physical reference.
+4. **Log exposure and negative H&D:** `log10(L)`, then a per-layer characteristic curve (toe, straight line, shoulder), giving **negative density** `D_neg` per layer, through a LUT (§5.5).
+5. **Grain (negative density domain, per layer, independent realizations):** map `D_neg → u = D_neg / D_max` (the Boolean coverage fraction, clamped to `[0, 1-ε]` because λ diverges at u = 1). Render grain per layer with layer-specific grain size distributions; fast layers get coarser grain. In the deterministic reference, grain is an identity pass-through.
+6. **Dye cross-talk / interlayer effects:** a 3×3 matrix (optionally plus an interimage term) **in density space**.
+7. **Print / scan stage:** v3 default is (b) and (a) is a stretch goal.
+   - (b) Scan-inversion model: invert the negative densities, apply per-channel base (orange mask) neutralization, then a scan tone curve.
+   - (a) Print-film emulation: printer-light exposure, print-stock H&D, print density, viewing illuminant.
+8. **Display output transform:** linear Rec.2020 to the output primaries (sRGB/Rec.709 by default; Display P3 for the Pixel gallery), then the standard OETF, then 16-bit. All metrics are defined on this output (§8).
+
+### 5.3 Stage 1A: `silvergrain` Audit, Cost Model & Grain-Engine Selection
+Notebooks `01_silvergrain_audit_and_sweep.ipynb` and `03_grain_engine_selection.ipynb`.
+1. **Runtime compatibility:** install against Colab's CUDA and `numba-cuda` versions.
+2. **Algorithmic audit:** document the input domain, per-channel vs. luminance handling, the grain radius distribution (log-normal? where is it capped?), the Gaussian filter σ, the shared MC offsets, the PRNG/cell hash (float or integer? 32- or 64-bit?), and the Poisson sampler.
+3. **Physical scale table:** for the virtual 35 mm format at 4032 px (8.9 µm/px), compute the expected **grains per pixel per layer** for the target stock's grain-size range. Also do this for 120 and half-frame virtual formats.
+4. **Cost model:** measure silvergrain runtime as a function of (grains per pixel, N, megapixels) on Colab. Fit the model, then extrapolate to mobile throughput using the Phase 0 micro-benchmarks.
+5. **Implement the three grain engines in `filmlab/grain/`** with one integer-only 32-bit PRNG (for example a PCG-style or `lowbias32` hash keyed on global cell coordinates, layer and seed):
+   - **G1, Boolean MC (pixel-wise Newson):** grains come from cell-hashed Poisson processes in global coordinates. Radii are capped at a fixed quantile (`r_max`), so tile margins are exactly `ceil(r_max + 3σ_filter)` px. Use **thinning** for coherence across density: each grain gets a hashed uniform "sensitivity" `v`, and it develops when `v < λ(u)/λ_max`. This makes the realizations monotone in exposure, which matches the physics.
+   - **G2, Boolean grain atlas:** precompute G1 grain fields per density bin (one coupled realization through thinning) as tileable textures in the Film Stock Profile. On device, sample them with hashed per-tile offsets/rotations and interpolate between bins.
+   - **G3, calibrated Selwyn/Gaussian synthesis:** density-dependent Gaussian noise, filtered to match G1's measured PSD and σ_D(D) curve. Valid where grains per pixel ≫ 1 (central-limit regime). Calibrate it to the stock's published **diffuse RMS granularity** (48 µm aperture, D = 1.0).
+6. **Oracle check:** G1 must match silvergrain statistically (Welch PSD within ±5% and σ_D(D) within ±5% on the step wedge) at matched parameters. G2 and G3 are then validated against G1.
+7. **Decision gate D3:** choose the grain engine and N per (device × preset) from the cost model and the gates. Expected outcome: Fast = G3, Balanced = G2, Max = G1 where the budget allows. Record the decision in `docs/DECISIONS.md`.
+
+### 5.4 Algorithmic vs. Physical Halation References
+- **Algorithmic:** the exact mip-pyramid algorithm of §6.2, in FP32 NumPy/CuPy. The parity gates compare against this.
+- **Physical:** a full-resolution FFT convolution with the same PSF. Report the mip approximation error (P99 ΔE2000 inside halos, and radial-profile error on point sources), and require it ≤ 1.0 ΔE2000 P99 before the mip design is frozen.
+- **Energy conservation test:** the total added halation energy for the point-source array must equal `k·ΣS` within 0.5%.
+
+### 5.5 Film Stock Profile (Single Source of Truth)
+A JSON file + binary LUT bundle, content-hashed, containing:
+- the virtual format, layer exposure matrix and halation `w`, `k`, σᵢ (mm), and `β`;
+- the H&D LUTs (≥ 4096 entries over log exposure, linear interpolation done identically on both sides);
+- the dye cross-talk matrix and print/scan curve LUTs;
+- the per-layer grain parameters (µm radius distribution, `r_max`, σ_filter, ε) and G2 atlases;
+- G3 calibration tables (σ_D(D) and PSD shape) and the output transform.
+
+Initial target stocks: one color negative (for example a Portra 400-class stock) and one tungsten motion-picture stock without remjet (CineStill 800T-class, the halation showcase). The final choice is decision D5. Use characteristic curves, spectral sensitivities and RMS granularity from public manufacturer datasheets.
+
+---
+
+## 6. Phase 2: Track 1 — Pixel 6a & the Unified Vulkan Engine
+
+### 6.1 Streaming Memory Architecture
+Nothing is ever resident at full resolution in FP32.
+
+| Stage | Resident data | Approx. peak |
+| :--- | :--- | :--- |
+| Ingest (LibRaw, CPU) | CFA 24 MB + LibRaw `image[4]` ~97 MB | ~125 MB, **released before GPU stage** |
+| Linear frame | Written row-wise to a memory-mapped file on disk (FP16 RGB + clip mask, ~75 MB on disk, paged) | Page cache only |
+| Pass A0, streaming downsample | Energy-conserving 2×2 box downsample, streamed tile by tile into mip level 1 (1/2 res, FP16 RGBA ~24 MB) | ~30 MB |
+| Pass A, halation pyramid | Levels 1–5 (1/2 … 1/32) + separable Gaussians per PSF component + upsample/sum into a 1/2-res halation map | ~35–45 MB |
+| Pass B, tiles | Input tile + margin, output tile (FP32 RGBA), profile LUTs, G2 atlas | ~40 MB at 1024², ~15 MB at 512² |
+| Output | Streamed to disk (16-bit TIFF strips, plus an 8-bit/10-bit HEIF or JPEG for the gallery) | Small |
+
+**Budgets:** ingest peak ≤ 150 MB on both phones. GPU-stage peak (native + Vulkan) ≤ 150 MB on Moto and ≤ 250 MB on Pixel. Measure with `dumpsys meminfo` (PSS + Graphics/GL mtrack) and `VK_EXT_memory_budget`.
+If LibRaw's ingest peak or CPU time fails D2 on the Moto, fall back to **Option B**: GPU tile-wise Malvar–He–Cutler demosaic straight from the CFA (24 MB). That demosaicer is then implemented identically in `filmlab` and checked against LibRaw only as a quality reference.
+
+### 6.2 Passes
+1. **Pass A, global mip-pyramid halation:** 5 levels by default (the broad PSF tails need the 1/32 level at 4032 px). Each PSF Gaussian is evaluated at the coarsest level where its σ ≥ ~1.5 px at that level. Normalized weights keep energy exact.
+2. **Pass B, tiled film chain:** layer exposure, halation add (bilinear upsample from 1/2 res), log/H&D LUT, grain (G1/G2/G3), cross-talk, print/scan, output transform.
+   - Tile margin is `ceil(r_max + 3σ_filter)` px (G1) or the atlas filter support (G2/G3), typically 4–16 px.
+   - All randomness is a function of **global** coordinates, so the output is tile-invariant (gated in §8).
+3. **Precision rules:**
+   - FP32 for log-exposure math, LUT interpolation coordinates, color matrices and the Pass-B accumulators. The PRNG is **integer-only**; no float hashes like `fract(sin(x))`.
+   - FP16 is allowed only for mip-pyramid storage/blur and the G2 atlas storage, only where the device supports it, and only if the deterministic gate still passes.
+4. **Shaders:** one GLSL source tree. Workgroup size and precision come from specialization constants per Device Profile, tuned to the subgroup size (16 on Mali, 64/128 on Adreno).
+
+### 6.3 Phased Delivery
+- **Phase 2A, offline `.DNG` processor (MVP):** loads DNGs, runs native ingest + Vulkan, writes per-stage checkpoint dumps on request, and logs Vulkan timestamp per-pass timings, peak memory and thermal headroom.
+  - **Gate:** all §8 gates against `golden_references/pixel_6a/`.
+- **Fast preview path:** a ~1 MP downscaled develop (G3 grain) in ≤ 1 s, for post-capture review. It uses the same shaders with a different Device Profile.
+- *[3.1]* **Phase 2A′, Google Camera import (likely the main Track 1 path):** a share target / picker that takes `*.RAW-02.ORIGINAL.dng` files from Google Camera and develops them. HDR+ merged RAWs are cleaner than anything a single-frame Camera2 capture can produce, and this route needs no camera UI. Phase 2B then only matters for what Google Camera can't do: manual brackets, long exposures, and a capture flow that matches the Moto's. See D8.
+- **Phase 2B, Camera2 capture & thermal queue:**
+  - `RAW_SENSOR` capture with manual shutter/ISO, optional bracket, and optional burst (aligned CFA-domain merge in native ingest).
+  - Development runs in a serialized foreground-service queue, paced with `getThermalHeadroom()` (ADPF where available).
+  - Saved to MediaStore with EXIF preserved.
+
+---
+
+## 7. Phase 3: Track 2 — Moto G 5G (2023) Profile
+
+The same engine with `moto_g_5g_2023.json`:
+1. **Night pre-conditioning that targets the real problem:**
+   - CFA hot-pixel rejection (already in shared ingest, both devices).
+   - **Burst stacking:** capture N × `1/8s` frames (default 8, so ~1 s effective, ~√8 noise reduction). Accumulate them sequentially into one FP32 CFA buffer (~48 MB), with global alignment (tripod mode first).
+   - An optional mild luminance denoise in the shared native ingest, so it is bit-exact in both references, applied before grain so sensor noise isn't doubled by film grain.
+   - Exposure lift is simply the EI scalar in §5.2.1.
+2. **Memory envelope:** `tile_size = 512`, streaming architecture, and the §6.1 budgets. Use the Option B demosaic if D2 says LibRaw doesn't fit.
+3. **Conditional FP16:** enabled only if Phase 0 confirms the extensions and the deterministic gate passes with FP16. Otherwise fall back to FP32.
+4. **Quality presets:** Fast / Balanced / Max mapped to grain engine and N via D3.
+5. **720p grain loupe:** a 1:1 tap-to-loupe viewer, plus a 2:1 option, because physically sized grain is near the pixel pitch.
+6. **Test logistics:** batch everything into scheduled sessions with the friend, following `docs/MOTO_TEST_PROCEDURE.md`. The procedure is: install the APK, run diagnostics, capture scenes, run the benchmark suite, then export one zip.
+
+---
+
+## 8. Phase 4: Verification Gates, Benchmarks & Scaling
+
+All gates run automatically. In Colab they run as pytest (`filmlab` vs. itself and vs. the oracle). On device they run from the 2A harness, with the results compared in Colab.
+
+### 8.1 Gates
+| Gate | Metric | Threshold |
+| :--- | :--- | :--- |
+| **Ingest parity** | Native ingest Colab build vs. Android build | **Bit-exact** |
+| **Per-stage checkpoints** | Max abs error at layer_exposure / halation / density | ≤ 1e-3 relative (localizes failures) |
+| **Deterministic parity** (grain off, display-encoded 16-bit) | PSNR; ΔE2000 via output RGB → XYZ (D65) → CIELAB | PSNR ≥ 45 dB; median ΔE ≤ 0.5; **P99 ΔE ≤ 2.0** |
+| **Tile invariance** | Output at tile 512 vs. 1024 vs. 2048 (and A0 tile order) on the seam-stress image | **Bit-exact** with FP32 path; seam detector ≤ noise floor with FP16 |
+| **Seeded grain parity** (same seed/profile) | Fraction of pixels with \|Δ\| ≤ 1/1023 (10-bit) | ≥ 99% (Poisson-boundary flips allowed) |
+| **Stochastic grain parity** (step wedge) | Welch-averaged radial PSD (≥ 64 patches per step); σ_D(D) RMS granularity curve | Within ±5% across all frequencies and steps |
+| **Halation approximation** (vs. physical reference) | P99 ΔE in halo regions; point-source radial profile | P99 ΔE ≤ 1.0; profile error ≤ 5% |
+| **Robustness** | NaN/Inf count on all scenes, incl. saturated neon and all-clipped frames | 0 |
+| **Peak memory** | Ingest peak / GPU-stage peak | ≤ 150 / ≤ 150 MB (Moto); ≤ 150 / ≤ 250 MB (Pixel) |
+| **Develop time** (Balanced, 12 MP, median of 5 warm runs) | Wall clock | Target ≤ 5 s (Pixel) / ≤ 15 s (Moto). **Provisional until D3.** |
+| **Thermal** | Develop-time drift over 10 consecutive shots | ≤ 30% slowdown; no thermal-status ≥ SEVERE |
+
+### 8.2 Benchmark Matrix (`BENCHMARK_LOG.md`)
+| Metric | Colab CUDA (golden) | Pixel 6a | Moto G 5G 2023 | Lever |
+| :--- | :--- | :--- | :--- | :--- |
+| Ingest time (LibRaw / Option B) (ms) | | | | D2 |
+| Burst merge time (ms, N frames) | | | | N, alignment |
+| Pass A0+A halation (ms) | | | | Levels, FP16 |
+| Pass B grain (ms) per engine G1/G2/G3 | | | | D3, N, tile |
+| Ingest peak / GPU peak (MB) | | | | Streaming, tile size |
+| Thermal drift over 10 shots (%) | N/A | | | Queue pacing |
+| Deterministic PSNR / median / P99 ΔE | ∞ / 0 / 0 | | | Precision |
+| Grain PSD / σ_D(D) error (%) | 0 | | | Engine |
+
+Method: Vulkan timestamp queries for passes, `SystemClock.elapsedRealtimeNanos` for wall clock, cold and warm runs reported separately, and the median of 5 runs.
+
+### 8.3 Scaling Forward (S25 Ultra Class)
+Add a new Device Profile only: larger tiles, G1 at higher N, higher-resolution and multi-frame DNGs, more pyramid levels, and optional spectral (more than 3 bands) halation. Because all physics is in mm/µm on the virtual format, the look stays the same across resolutions. Use the measured scaling curves from §8.2 to predict flagship performance before testing on one.
+
+---
+
+## 9. Milestones & Exit Criteria
+
+| Milestone | Scope | Exit criteria |
+| :--- | :--- | :--- |
+| **M0** | Repo + Drive scaffold, Phase 0 diagnostics APK, captures A–E, license review | Both diagnostics JSONs collected; D1/D4 recorded; all scene sets on Drive |
+| **M1** | Native ingest library + `filmlab` color pipeline | Ingest validation (§5.1.7) passes; rawpy cross-check is sane; D2 decided |
+| **M2** | Film model (halation, H&D, cross-talk, print/scan, output) + Film Stock Profile v1 | Halation approximation + energy gates pass; NaN gate passes; deterministic goldens exported |
+| **M3** | Grain engines G1/G2/G3 + oracle check + cost model | Oracle gate passes; D3 decided; grained goldens exported |
+| **M4** | Phase 2A Vulkan processor on Pixel 6a | All §8.1 gates pass on Pixel |
+| **M5** | Phase 2B camera + queue + preview path on Pixel | Capture-to-saved-image works for 10-shot sequences within thermal gate |
+| **M6** | Phase 3 Moto profile + burst stacking | All §8.1 gates pass on Moto in one test session |
+| **M7** | Benchmark report + scaling blueprint | `BENCHMARK_LOG.md` complete; scaling curves published |
+
+---
+
+## 10. Decision Log (Seed for `docs/DECISIONS.md`)
+
+| ID | Decision | Status |
+| :--- | :--- | :--- |
+| D1 | Working space = linear Rec.2020, D65 (rather than ACEScg/D60, to avoid an extra adaptation step) | **Decided (v3)** |
+| D2 | Demosaic: LibRaw NDK (Option A, default) vs. GPU Malvar–He–Cutler (Option B), per device | Pending Phase 0 micro-benchmarks + M1 memory measurement |
+| D3 | Grain engine and N per device × preset | Pending Stage 1A cost model (M3) |
+| D4 | Code hosting: local git + private GitHub remote; Drive for data only | **Needs owner confirmation** |
+| D5 | Target film stocks and default virtual format | **Needs owner choice** (proposed: Portra 400-class + CineStill 800T-class, 35 mm) |
+| D6 | Print/scan model: scan-inversion first, print-film emulation as stretch | Decided (v3), revisit after M2 |
+| D7 | Gallery output: sRGB JPEG vs. Display P3 HEIF on Pixel | Pending M5 |
+| D8 *[3.1]* | Track 1 input source: import Google Camera HDR+ DNGs (2A′) as the primary path vs. our own Camera2 capture (2B) | Leaning to 2A′ primary, 2B for brackets and long exposures; confirm after the HDR+ vs. single-frame noise comparison (§4.1) |
+
+---
+
+## 11. Risk Register
+
+| Risk | Likelihood | Impact | Mitigation |
+| :--- | :--- | :--- | :--- |
+| Boolean MC (G1) too slow on mobile at physical grain sizes | High | High | G2/G3 engines; D3 gate based on a measured cost model |
+| LibRaw ingest exceeds Moto CPU time or memory | Medium | Medium | Option B GPU demosaic; streaming to mmap file |
+| silvergrain license prevents porting | Medium | Medium | Clean-room G1 from the Newson et al. paper; silvergrain used only as a black-box oracle |
+| Moto carrier firmware lacks RAW or the lens shading map | Medium | High (Track 2) | Phase 0 blocking probe; fallback: flat-field-derived GainMap from Scene E |
+| Vendor `exp`/`log` drift or driver bugs break parity | Medium | Medium | LUT-based transfers; integer PRNG; per-stage checkpoints to localize |
+| Pixel 6a thermal throttling breaks multi-shot UX | High | Medium | Serialized queue with headroom pacing; fast preview path |
+| Clipped night highlights make halation too weak | High | Medium | Brackets/bursts; documented `β` clip extrapolation |
+| Limited access to the friend's Moto | High | Medium | One diagnostics APK, scripted batched sessions, everything exportable in one zip |
+| Two harnesses edit the same files concurrently | Medium | Medium | Git branches per harness, the `harness_changelog.md` protocol, `DECISIONS.md` as the single record |
+
+**Out of scope (v3):** lens/gate effects (gate weave, dust, scratches), scanner emulation beyond the tone curve, live film-look viewfinder, video.
+
+---
+
+## 12. Immediate Checklist
+
+1. **Confirm D4 and D5** (code hosting; target stocks/virtual format).
+2. **Scaffold** the git repository (§2 layout) on local disk and the Drive data tree. Initialize `BENCHMARK_LOG.md` and `docs/DECISIONS.md` with D1–D7.
+3. **License review** of `kjerk/silvergrain`, the Newson et al. code and LibRaw. Record the results.
+4. **Build the diagnostics mode** of the APK (Camera2 + Vulkan probes, micro-benchmarks, thermal baseline), run it on the Pixel 6a, and schedule the Moto session.
+5. **Capture Scenes A–E** on a tripod with the lens shading map enabled, including brackets (both phones) and the night burst.
+6. **Configure `colab-mcp`**, clone the repo in Colab, mount Drive, and generate the synthetic targets (§4.4).
+7. **Start M1 and Stage 1A in parallel:** native ingest + color validation on Scene D/E, and the silvergrain audit + physical scale table + cost-model sweep.
+8. *[3.1]* When the Drive tree is scaffolded, move the two files in `pixel6a_sample/` to `raw_samples/pixel_6a/daylight/` (they are Scene A material). Then capture the missing scenes (B, B2, C, D, E) at 4:3.
+
+---
+
+## 13. Pixel 6a Sample Findings *[3.1]*
+
+Two DNGs were inspected (`pixel6a_sample/PXL_20261218_221656870.RAW-02.ORIGINAL.dng` and `…221846767…`) using `rawpy`/LibRaw 0.21 and `tifffile` (metadata, raw statistics, GainMap and warp parsing, and a DNG-spec color check).
+
+| Property | Sample 1 (landscape: sky, clouds, hills, sunlit houses, shaded tree) | Sample 2 (portrait, backlit tree against sky) | Plan consequence |
+| :--- | :--- | :--- | :--- |
+| Source | Google Camera, `Software = HDR+ 1.0`, DNG 1.6 | same | HDR+ merged RAW, not single-frame (D8, §6.3) |
+| Raw size / crop | 4032×2268 (16:9), DefaultCrop 4016×2252 | same, `Orientation = 6` (rotate 90°) | Shoot 4:3; px/mm comes from the active-array width (§1.3) |
+| Encoding | Lossless JPEG, 256×256 tiles, 14-bit-range data (white 16303) | white 16304 | Android needs a lossless-JPEG DNG decoder (LibRaw) even if D2 picks Option B |
+| Black level | 960.2 / 959.8 / 959.7 / 959.4 DN (rational, per CFA site) | ~955–958 DN | FP32 black subtraction, signed values (§5.1.6b) |
+| Exposure | 1/2923 s, f/1.7, ISO 58, BaselineExposure +0.50 EV | 1/1670 s, f/1.7, ISO 56, +0.63 EV | Apply `2^BaselineExposure` at ingest |
+| Clipping | **0%** of pixels; max green = 0.63 of white | 0.09% of green, 0.10% of 2×2 cells (sunlit surfaces seen through leaves) | HDR+ protects daylight highlights well. Clipped-source halation matters mainly at night, so Scene B is still needed |
+| Lens shading (OpcodeList2) | 4 per-CFA-plane GainMaps, 22×40 points, gain 1.00–1.05 at center, **up to ×3.17 (R) in corners (~1.7 EV)** | up to ×3.09 | Mandatory. LibRaw/rawpy ignore it (their previews have visibly dark corners) |
+| Distortion (OpcodeList3) | WarpRectilinear, 1 plane, max shift ~7.3 px | ~7.1 px | Must be in both references or parity fails at the edges (§5.1.6b) |
+| Color | WB from AsShotNeutral matches LibRaw exactly. Estimated CCT 5805 K (5612 K without CameraCalibration) | 6326 K (6172 K) | DNG-spec ForwardMatrix path. LibRaw's own sRGB output differs by ~1–2% R/B on neutrals, so our color math (not LibRaw's) is the reference |
+| Noise (NoiseProfile) | S≈6.2e-5, O≈3.3e-7 (R): SNR ≈ 53 at 18% gray, ≈ 10 at 1% | similar | See below |
+
+**Sensor noise vs. film grain:** at 18% gray the HDR+ sensor noise corresponds to σ_D ≈ 0.008 per pixel. For a typical ISO 400 color negative (diffuse RMS granularity ~8–10, i.e. σ_D ≈ 0.008–0.010 measured through a 48 µm aperture), Selwyn scaling to an 8.9 µm virtual pixel gives σ_D ≈ 0.04–0.05 per pixel. Film grain should therefore be about 5× the sensor noise in the midtones, and the two are comparable only in deep shadows (≈1% exposure). So on Pixel HDR+ input, denoising only matters for shadows; the Moto's single-frame input will need it more. These figures are estimates and will be replaced by measurements in Stage 1A.
+
+**Scene coverage:** both samples are Scene A (daylight, high contrast). Sample 2 is also a useful **halation edge test**: bright sky and sunlit surfaces behind dark, finely detailed foliage. Scenes B, B2, C, D and E still need to be captured.

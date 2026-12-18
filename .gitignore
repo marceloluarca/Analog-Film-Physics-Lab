@@ -1,0 +1,26 @@
+# Raw camera data and generated images stay out of git (kept on Google Drive; see README "Data")
+*.dng
+*.DNG
+*.tif
+*.tiff
+*.exr
+*.npy
+*.npz
+golden_references/
+raw_samples/
+pixel6a_sample/
+synthetic_targets/
+
+# Local collaboration log between LLM harnesses (never committed)
+harness_changelog.md
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+*.egg-info/
+
+# Secrets / local config
+.env
+*.key

@@ -1,0 +1,178 @@
+# Analog Film Physics Lab: Dual-Device Project Plan
+
+**Target Repository Reference:** `kjerk/silvergrain` (Physically Based Film Grain Rendering)  
+**R&D Environment:** Antigravity + Google Colab GPU via `googlecolab/colab-mcp`  
+**Target Devices:**
+1. **Track 1 (Primary):** Google Pixel 6a
+2. **Track 2 (Hardware-Adapted):** Motorola Moto G 5G (2023)
+3. **Future Scaling Horizon:** Flagship-class hardware (e.g., Samsung Galaxy S25 Ultra)
+
+---
+
+## 1. Project Philosophy & Strategy
+
+Rather than building a single lowest-common-denominator Android app, this project separates **optical/chemical physics research** from **device-specific GPU engineering**:
+
+1. **One Shared Ground Truth (Colab CUDA):** All physics formulas—linear RAW demosaicing, halation light scatter, film density S-curves, color response, and Monte Carlo silver-halide grain—are first designed, tuned, and validated in Python on a Colab NVIDIA GPU. These outputs serve as the visual "Golden Reference."
+2. **Track 1 — Pixel 6a First:** Build a full-fidelity native Android pipeline tuned to the Pixel 6a's stronger Mali-G78 GPU and 6 GB RAM. Validate visual parity directly against the Colab CUDA reference.
+3. **Track 2 — Moto G 5G (2023) Second:** Reuse the verified physics equations from Track 1, then re-architect the execution engine specifically for the Motorola's tighter hardware envelope (4 GB RAM, Adreno 619 GPU, stricter Camera2 night exposure limits).
+4. **Hardware Trade-Off Study:** Log runtime, memory footprint, thermals, and visual fidelity across both builds to establish a repeatable hardware-tier blueprint for scaling up to flagship sensors and GPUs later.
+
+---
+
+## 2. Recommended Google Drive Workspace Structure
+
+Create this folder tree in Google Drive so Colab notebooks, raw test photos, and Antigravity planning docs share a single source of truth:
+
+```text
+Analog-Film-Physics-Lab/
+├── PROJECT_PLAN.md                # This master plan
+├── BENCHMARK_LOG.md               # Cross-device timing, RAM, thermal, and visual notes
+├── raw_samples/
+│   ├── pixel_6a/
+│   │   ├── daylight/              # .DNG files
+│   │   └── night_halation/        # .DNG files (streetlights, neon, headlights)
+│   └── moto_g_5g_2023/
+│       ├── daylight/              # .DNG files
+│       └── night_halation/        # .DNG files
+├── notebooks/
+│   ├── 01_silvergrain_sweep.ipynb # Stage 1: grain radius, sigma, Monte Carlo N sweeps
+│   └── 02_darkroom_pipeline.ipynb # Stage 2: full 4-stage linear RAW -> film pipeline
+└── golden_references/
+    ├── pixel_6a/                  # Colab CUDA ground-truth outputs (16-bit TIFF / PNG)
+    └── moto_g_5g_2023/            # Colab CUDA ground-truth outputs
+```
+
+---
+
+## 3. Target Hardware Comparison Matrix
+
+| Specification | Track 1: Google Pixel 6a | Track 2: Moto G 5G (2023) | Future Scaling Target (S25 Ultra Class) |
+| :--- | :--- | :--- | :--- |
+| **Sensor / RAW Output** | 12.2 MP Sony IMX363 (DNG via Camera2) | 48 MP quad-binned to 12.0 MP `4000x3000` (DNG via Camera2) | High-res / multi-frame RAW DNG |
+| **Manual Night Limits** | Flexible shutter and ISO via Camera2 | Capped at `1/8s` shutter and `ISO 1600` analog ISO | Long shutter + high clean ISO |
+| **SoC & GPU** | Google Tensor G1 / ARM Mali-G78 MP20 | Snapdragon 480+ 5G / Adreno 619 (650 MHz) | Flagship Adreno (multi-TFLOPS) |
+| **Compute Throughput** | ~1.94 TFLOPS (FP32) | 332.8 GFLOPS (FP32) / 665.6 GFLOPS (FP16) | 3+ TFLOPS (FP32) / 6+ TFLOPS (FP16) |
+| **Graphics / Compute API** | Vulkan 1.1 / OpenGL ES 3.2 | Vulkan 1.1 / OpenGL ES 3.2 / OpenCL | Vulkan 1.3+ |
+| **System RAM** | 6 GB | 4 GB (shared across OS, camera, GPU) | 12+ GB |
+| **Display Preview** | 1080p OLED (429 ppi) | 720p IPS LCD (270 ppi) | QHD+ OLED (500+ ppi) |
+| **Primary Engineering Bottleneck** | Sustained thermal throttling on Tensor G1 | 4 GB RAM OOM risk, lower FP32 throughput, darker night RAWs | Thermal headroom at ultra-high Monte Carlo `N` |
+
+---
+
+## 4. Phase 0: Pre-Flight Verification & Tooling Setup
+
+### 4.1 Real-World Test Capture (Both Phones)
+Before writing shaders, capture matched `.DNG` test sets on both phones:
+- **Scene A (Daylight High Contrast):** Harsh sunlight + deep shadows (tests film highlight roll-off and shadow grain clumping).
+- **Scene B (Night Point Lights):** Streetlights, neon signs, car headlights against dark skies (tests physical halation scatter and low-light RAW noise floor).
+- **Scene C (Skin Tones / Mixed Indoor Light):** Tests color chemistry and dye-layer shifts.
+
+### 4.2 Moto G 5G (2023) Carrier Sanity Check
+Have your friend run **Camera2 API Probe** (or enable Camera2 + DNG capture inside **Open Camera**) on their exact device to confirm their carrier firmware exposes raw `.DNG` files without vendor restrictions.
+
+### 4.3 Antigravity + `colab-mcp` Setup (Personal PC)
+Ensure `Python`, `git`, and `uv` (`pip install uv`) are installed, then register the official Colab MCP server in Antigravity's MCP configuration:
+
+```json
+{
+  "mcpServers": {
+    "colab-mcp": {
+      "command": "uvx",
+      "args": ["git+[https://github.com/googlecolab/colab-mcp](https://github.com/googlecolab/colab-mcp)"],
+      "timeout": 30000
+    }
+  }
+}
+```
+
+Workflow note: Open Colab in the browser, attach a GPU runtime, approve the `colab-mcp` connection, mount Google Drive to `/content/drive/MyDrive/Analog-Film-Physics-Lab`, and let Antigravity drive cell creation and GPU execution.
+
+---
+
+## 5. Phase 1: Shared Physics Lab in Google Colab (Stages 1 & 2)
+
+### Stage 1A: `kjerk/silvergrain` Parameter Exploration
+- Install `kjerk/silvergrain` with NVIDIA CUDA (`numba-cuda`) enabled in Colab.
+- Run structured parameter sweeps on Pixel 6a and Moto G 5G crops across:
+  - **Grain radius (`grain_radius`):** Simulates film speed (e.g., finer 200 ISO vs. coarser 800 ISO emulsion crystals).
+  - **Radius variance (`grain_sigma`):** Controls organic crystal clumping vs. uniform digital noise.
+  - **Monte Carlo samples (`n_monte_carlo`):** Maps the exact visual quality-vs-speed knee (find the lowest `N` where visual degradation stops being noticeable at 100% zoom).
+
+### Stage 1B: The 4-Stage Linear Darkroom Pipeline (Python Prototype)
+Build a modular, deterministic pipeline in `02_darkroom_pipeline.ipynb` operating strictly on linear sensor light before display gamma is applied:
+
+1. **Linear RAW Ingest (`rawpy`):** Demosaic `.DNG` files into linear 32-bit floating-point RGB with auto-brightening disabled, preserving true highlight headroom and white balance multipliers.
+2. **Physical Halation Pass (CineStill-Style):**
+   - Threshold and isolate high-intensity linear highlights above a tunable knee.
+   - Apply multi-scale radial Gaussian/exponential blur to model light scattering off the unbacked film base.
+   - Weight scatter heavily into the Red channel (with a minor Green bleed for warm orange core) and add back in linear space.
+3. **Film Density Curve & Color Chemistry:**
+   - Apply a smooth S-shaped sensitometric curve (shoulder + toe) so bright lights roll off softly instead of hard-clipping.
+   - Apply a 3x3 color matrix / cross-talk matrix to mimic chemical dye-coupler interactions across Red, Green, and Blue emulsion layers.
+4. **Physically Based Grain Synthesis (`silvergrain`):**
+   - Pass the tone-mapped linear/density image into the Boolean-model + Monte Carlo renderer.
+   - Export uncompressed outputs to `golden_references/` as the visual benchmark for both Android builds.
+
+---
+
+## 6. Phase 2: Track 1 — Google Pixel 6a Native Pipeline
+
+**Objective:** Achieve maximum physical fidelity against the Colab CUDA Golden Reference while keeping processing smooth and thermally stable on Tensor G1.
+
+### Architectural Choices (Pixel 6a)
+- **Capture Layer:** Android Camera2 / CameraX configured for uncompressed 12.2 MP `RAW_SENSOR` (`.DNG`) capture with manual shutter/ISO override and exposure-bracketing option for night scenes.
+- **Compute Engine:** **Vulkan 1.1 Compute Shaders** running directly on the **Mali-G78 MP20** GPU.
+- **Precision Strategy:** **FP32** for linear RAW ingest, halation threshold/scatter accumulation, and density curves (zero banding in bright night halos), switching to mixed precision only if shader profiling shows a clear speedup with zero visual drift.
+- **Memory Layout:** Full-frame or coarse-tiled (`2048x2048`) GPU storage buffers, safely within the 6 GB RAM ceiling.
+- **Thermal Pacing (Tensor G1 Specific):** Execute development in a serialized background WorkManager / foreground-service queue (one image at a time, similar to AaronFilm's development roll) with brief thermal cool-down checks between queued shots so Tensor G1 does not throttle mid-shader.
+- **Verification Gate:** Compare Pixel 6a on-device outputs side-by-side against `golden_references/pixel_6a/` (100% crops on night halation edges and midtone grain texture) before starting Track 2.
+
+---
+
+## 7. Phase 3: Track 2 — Motorola Moto G 5G (2023) Native Pipeline
+
+**Objective:** Reuse the exact physics formulas validated in Phase 1 and Phase 2, but engineer a dedicated mobile execution pipeline built around the Moto G 5G's hardware realities.
+
+### Deliberate Divergences from the Pixel 6a Pipeline
+1. **Night-RAW Pre-Conditioning (Solving the `1/8s` / `ISO 1600` Cap):**
+   - Because single-frame night DNGs will arrive darker and carry higher sensor read noise than the Pixel 6a, insert an optional linear exposure-lift step paired with lightweight chroma-only noise suppression *before* the halation threshold. This prevents random digital hot pixels in dark shadows from triggering false red halation spots.
+2. **Strict Tile-Based GPU Execution (Solving the 4 GB RAM Limit):**
+   - Process the `4000x3000` image in **`512x512` overlapping tiles** rather than full-frame float buffers.
+   - Include a border halo margin around each tile equal to the halation blur radius so glow spreads seamlessly across tile seams with zero grid artifacts.
+   - Keep peak native + GPU buffer allocation under ~150-200 MB to prevent Android's low-memory killer from terminating background development.
+3. **FP16-First Shader Pipeline (Exploiting Adreno 619 Architecture):**
+   - Write the halation blur passes, color matrices, and grain evaluation kernels using **16-bit half-precision floats (`float16_t`)** wherever range permits, unlocking the Adreno 619's 2x FP16 throughput (~665.6 GFLOPS vs. ~332.8 GFLOPS FP32) and halving memory bandwidth.
+   - Retain FP32 strictly for pixel-coordinate hashing and random number generation inside the Poisson/Monte Carlo grain kernel to avoid repeating pattern artifacts.
+4. **Adaptive Quality Presets:**
+   - Expose three user-selectable Monte Carlo sampling tiers—**Fast (Preview)**, **Balanced (Daily Roll)**, and **Max (Archival)**—so your friend can choose between fast turnaround and Colab-grade grain density.
+5. **720p Display Grain Loupe:**
+   - Because the 270 ppi LCD hides fine grain when zoomed out, include a dedicated 1:1 tap-to-loupe viewer so your friend can actually inspect crystal structure and halation transitions on-device.
+
+---
+
+## 8. Phase 4: Cross-Device Benchmarking & Future Scaling Blueprint
+
+Track every milestone in `BENCHMARK_LOG.md` using a uniform test set (one daylight DNG and one night halation DNG per device):
+
+| Metric | Colab CUDA (Ground Truth) | Pixel 6a (Track 1) | Moto G 5G 2023 (Track 2) | Notes / Optimization Lever |
+| :--- | :--- | :--- | :--- | :--- |
+| **Total Develop Time (s)** | | | | Target practical wait per shot |
+| **Halation Pass Time (ms)** | | | | Separable vs. multi-mip bloom |
+| **Grain Pass Time (ms)** | | | | Impact of Monte Carlo `N` |
+| **Peak RAM Usage (MB)** | | | | Full-frame vs. `512x512` tiled |
+| **Battery / Thermal Rise** | N/A | | | Throttling over 5 consecutive shots |
+| **Visual Parity (SSIM / 100% Crop)** | Baseline (1.0) | | | FP32 vs. FP16 visual delta |
+
+### Scaling Forward (e.g., Samsung Galaxy S25 Ultra)
+Comparing Track 1 and Track 2 gives you empirical curves for three scaling knobs—**tile size**, **floating-point precision**, and **Monte Carlo sample count (`N`)**. When moving to a flagship like the Galaxy S25 Ultra later, the exact same math unlocks higher-resolution DNG inputs, deeper multi-layer spectral halation, and higher Monte Carlo sample counts in a fraction of the time without rewriting the core physics from scratch.
+
+---
+
+## 9. Immediate Checklist When Back on Your Personal PC
+
+1. Create the `Analog-Film-Physics-Lab/` folder tree in Google Drive and save this document as `PROJECT_PLAN.md`.
+2. Capture 3-5 test `.DNG` photos tonight on your Pixel 6a (especially streetlights/neon for halation) and upload them to `raw_samples/pixel_6a/`.
+3. Ask your friend to run the quick Camera2 DNG check on the Moto G 5G (2023) and send over 3-5 `.DNG` samples for `raw_samples/moto_g_5g_2023/`.
+4. Add `colab-mcp` to Antigravity's MCP config, open a GPU Colab session, and mount Drive.
+5. Prompt Antigravity with `PROJECT_PLAN.md` to build `01_silvergrain_sweep.ipynb` first and generate your first GPU-accelerated grain sweeps on your Pixel 6a night shots.

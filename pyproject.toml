@@ -1,0 +1,22 @@
+[project]
+name = "filmlab"
+version = "0.0.1"
+description = "Reference (golden-tier) pipeline for the Analog Film Physics Lab: RAW ingest, colour, and (planned) film physics."
+requires-python = ">=3.12"
+dependencies = [
+  "numpy",
+  "scipy",
+  "rawpy",
+  "tifffile",
+  "imagecodecs",
+  "pillow",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[tool.setuptools]
+packages = ["filmlab"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

@@ -10,7 +10,8 @@ Physically based analog-film emulation for phone RAW photos. The goal is a singl
 | :--- | :--- |
 | Project plan | v3.1 in [`docs/plans/`](docs/plans/analog_film_physics_lab_plan_3.txt) (v1 and v2 kept for history) |
 | M1 prototype (`filmlab/`) | DNG metadata, per-site fractional black level, GainMap lens shading, FP32 Malvar–He–Cutler demosaic, DNG-spec ForwardMatrix → linear Rec.2020, gamut compression, lens warp. Validated only on two Pixel 6a daylight DNGs |
-| Film model (halation, H&D curves, grain) | Planned (M2, M3) |
+| Halation (`filmlab/halation.py`, M2 in progress) | Linear, energy-normalised, no threshold, radii in mm of film. Mip-pyramid version (the one the phone will run) plus a full-resolution FFT reference. Parameters are **placeholders** until a film stock is chosen (D5) |
+| Film model (H&D curves, dye cross-talk, grain) | Planned (rest of M2, M3) |
 | Android / Vulkan engine | Planned (M4 onward) |
 
 Decisions and open questions are tracked in [`docs/DECISIONS.md`](docs/DECISIONS.md).
@@ -28,13 +29,23 @@ uv run --with pytest --with-editable . pytest -q
 uv run --with-editable . python scripts/run_m1.py out path\to\file.dng
 ```
 
+`scripts/run_m2.py out file.dng` runs the same ingest, then halation with both the mip and the physical reference, prints their agreement, and saves a before / after / difference crop.
+
 `run_m1.py` writes a preview JPEG and a half-resolution FP16 `.npy` of the linear Rec.2020 result into `out/`, and prints a validation report (clipping, negative values, NaN count, applied lens-shading gain, timings).
 
 ## Data
 
 DNG files and generated reference images are **not** stored in git (see `.gitignore`); they live in a private Google Drive folder. To reproduce results you need your own RAW captures. Pixel 6a captures from Google Camera are 16:9 HDR+ merged DNGs, so set the camera to 4:3 for the full 12 MP. The plan's §4.1 lists the capture scenes (daylight, night lights, skin tones, colour chart, flat field).
 
-## Known limitations of the M1 prototype
+## Halation design result (M2)
+
+Mip pyramid vs. full-resolution reference, 36 mm virtual frame at 112 px/mm, PSF σ = 0.1 / 0.3 / 1.0 mm: running each Gaussian at the coarsest level where its σ is still ≥ 6 px (levels 0, 2, 4) keeps the worst-case isolated-point error at 0.18% of the peak halation value and the extended-source P99 relative error at 0.25%. A 1.5 px rule (the original v3 plan value) gave up to 9% of peak near sources. Total added energy matches the reference to 0.01%.
+
+## Known limitations of the M1 and M2 prototypes
+
+- Halation strength (`k`), source weights and PSF are placeholders, not fitted to a real film stock.
+- Clipped highlights are not yet extrapolated (the plan's β heuristic is not implemented). The daylight samples have almost none, so this needs the night scenes.
+- Daylight scenes are not a good test of the look: halation mainly shows up as a faint red lift in shadows next to bright sky.
 
 - The hot-pixel detector is report-only; on foliage it flags real detail, so nothing is replaced yet.
 - Absolute colour accuracy and the lens-warp direction have not been checked against a ColorChecker or the DNG spec's reference.

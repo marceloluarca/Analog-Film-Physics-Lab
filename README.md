@@ -42,4 +42,4 @@ DNG files and generated reference images are **not** stored in git (see `.gitign
 
 ## License
 
-No license has been chosen yet. Until one is added, all rights are reserved by the author.
+[MIT](LICENSE). Third-party code (`kjerk/silvergrain`, the Newson et al. reference code, LibRaw) has its own licenses and is reviewed before anything is ported; see [`docs/DECISIONS.md`](docs/DECISIONS.md).

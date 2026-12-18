@@ -84,7 +84,8 @@ def run(path, outdir):
     H, W = g_ratio.shape
     def gmean(fy, fx, s=0.04):
         y, x = int(fy * H), int(fx * W)
-        return np.nanmean(g_ratio[max(y - int(s * H), 0): y + int(s * H), max(x - int(s * W), 0): x + int(s * W)])
+        win = g_ratio[max(y - int(s * H), 0): y + int(s * H), max(x - int(s * W), 0): x + int(s * W)]
+        return np.nanmean(win) if np.isfinite(win).any() else float("nan")   # dark corner: no valid pixels
     print(f"  CCT = {cct:.0f} K | baseline exposure {info.baseline_exposure:+.2f} EV | hot-pixel candidates (not fixed) = {n_hot}")
     print(f"  samples below black (pre-clamp) = {neg_frac*100:.3f}% | clipped 2x2 cells = {cmask.mean()*100:.4f}%")
     print(f"  pixels with a negative Rec.2020 channel before gamut compression = {neg_before*100:.4f}%")

@@ -52,9 +52,14 @@ def _resample_variance(n: int) -> float:
 
 
 def halation_mip(S: np.ndarray, sigmas_px, weights, max_level: int = 5, min_sigma_level: float = 6.0,
-                 compensate: bool = True):
+                 compensate: bool = True, min_level: int = 1):
     """Mean-preserving mip pyramid. Each Gaussian runs at the coarsest level where its sigma is still >= min_sigma_level
-    px. With `compensate`, the variance added by the box-down / linear-up resampling is subtracted from the blur sigma."""
+    px, but never finer than `min_level`. With `compensate`, the variance added by the box-down / linear-up resampling
+    is subtracted from the blur sigma.
+
+    min_level = 1 (default) keeps the whole pass at half resolution or coarser: that is what the mobile memory and
+    bandwidth budget assumes (plan §6.1). min_level = 0 lets the narrowest Gaussian run at full resolution, which is
+    more accurate on point sources but costs a ~110-tap blur per pixel at full resolution on the phone."""
     H0, W0 = S.shape
     m = 2 ** max_level
     ph, pw = (-H0) % m, (-W0) % m
@@ -65,7 +70,7 @@ def halation_mip(S: np.ndarray, sigmas_px, weights, max_level: int = 5, min_sigm
     out = np.zeros_like(base)
     plan = []
     for s, wt in zip(sigmas_px, weights):
-        L = int(np.clip(np.floor(np.log2(max(s, 1e-6) / min_sigma_level)), 0, max_level))
+        L = int(np.clip(np.floor(np.log2(max(s, 1e-6) / min_sigma_level)), min_level, max_level))
         n = 2 ** L
         var = s * s - (_resample_variance(n) if (compensate and L > 0) else 0.0)
         sig_l = np.sqrt(max(var, 0.0)) / n

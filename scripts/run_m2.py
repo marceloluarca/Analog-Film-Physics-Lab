@@ -8,7 +8,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, ".."))
 sys.path.insert(0, HERE)
 import run_m1
-from filmlab import color, halation as hl, dng
+from filmlab import color, halation as hl, dng, devices
 
 
 def to_srgb8(lin2020, ev=0.0):
@@ -36,16 +36,18 @@ def run(path, outdir, profile=hl.DEFAULT_PROFILE):
     with contextlib.redirect_stdout(io.StringIO()):           # silence the M1 report
         rec = run_m1.run(path, outdir)
     # NB: run_m1 rotates for display; halation is isotropic so rotation does not matter for the physics
-    ppm = hl.px_per_mm(info.width)
-    print(f"\n=== {name}: {rec.shape[1]}x{rec.shape[0]} px, {ppm:.1f} px/mm  (1 px = {1000/ppm:.2f} um on the 36 mm virtual frame)")
+    aaw = devices.active_array_width_px(info)                 # full sensor width, not the delivered (maybe cropped) width
+    ppm = hl.px_per_mm(aaw)
+    print(f"\n=== {name}: {rec.shape[1]}x{rec.shape[0]} px delivered, sensor width {aaw} px -> {ppm:.1f} px/mm  "
+          f"(1 px = {1000/ppm:.2f} um on the 36 mm virtual frame)")
     sig = [s * ppm for s in profile.sigmas_mm]
     print(f"  PSF sigmas = {profile.sigmas_mm} mm = {[round(s, 1) for s in sig]} px, weights = {profile.weights}, k = {profile.k}")
 
     t = time.time()
-    out_m, Hm = hl.apply_halation(rec, info.width, profile, "mip", return_map=True)
+    out_m, Hm = hl.apply_halation(rec, aaw, profile, "mip", return_map=True)
     t_mip = time.time() - t
     t = time.time()
-    out_p, Hp = hl.apply_halation(rec, info.width, profile, "physical", return_map=True)
+    out_p, Hp = hl.apply_halation(rec, aaw, profile, "physical", return_map=True)
     t_phys = time.time() - t
 
     S = hl.source(rec, profile)

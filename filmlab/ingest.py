@@ -46,9 +46,12 @@ def apply_gain_maps(x: np.ndarray, info: DngInfo) -> np.ndarray:
     h, w = x.shape
     for gm in info.gain_maps:
         r0, c0 = gm.top, gm.left
-        sub = out[r0:h:gm.row_pitch, c0:w:gm.col_pitch]
+        r1, c1 = min(gm.bottom, h), min(gm.right, w)          # the opcode's own area, not the whole image
+        sub = out[r0:r1:gm.row_pitch, c0:c1:gm.col_pitch]
+        if sub.size == 0:
+            continue
         g = _interp_map(gm, sub.shape[0], sub.shape[1], r0, c0)
-        out[r0:h:gm.row_pitch, c0:w:gm.col_pitch] = sub * g
+        out[r0:r1:gm.row_pitch, c0:c1:gm.col_pitch] = sub * g
     return out
 
 

@@ -1,7 +1,8 @@
 # Analog Film Physics Lab: Dual-Device Project Plan (v3)
 
 **Supersedes:** `plans/analog_film_physics_lab_plan_2.txt` (v2, Antigravity) and `plans/analog_film_physics_lab_plan_1.txt` (v1)
-**Revision 3.1 (2026-12-18):** adds what was learned from the first two Pixel 6a sample DNGs in `pixel6a_sample/` (§13). Affected sections are marked *[3.1]*.
+**Revision 3.1 (2026-12-18):** adds what was learned from the first two Pixel 6a sample DNGs (§13; they now live in `raw_samples/pixel_6a/daylight/`). Affected sections are marked *[3.1]*.
+**Revision 3.2 (2026-12-18):** halation mip rule changed after measurement (§6.2: σ ≥ 6 px and level ≥ 1, decision D10); D5 decided; sample folders reorganised. Marked *[3.2]*.
 **Target Repository Reference:** `kjerk/silvergrain` (Physically Based Film Grain Rendering, Newson et al., 2017)
 **R&D Environment:** Antigravity + Claude Code (coordinated through `harness_changelog.md`) + Google Colab GPU via `googlecolab/colab-mcp`
 **Target Devices:**
@@ -250,7 +251,7 @@ Nothing is ever resident at full resolution in FP32.
 If LibRaw's ingest peak or CPU time fails D2 on the Moto, fall back to **Option B**: GPU tile-wise Malvar–He–Cutler demosaic straight from the CFA (24 MB). That demosaicer is then implemented identically in `filmlab` and checked against LibRaw only as a quality reference.
 
 ### 6.2 Passes
-1. **Pass A, global mip-pyramid halation:** 5 levels by default (the broad PSF tails need the 1/32 level at 4032 px). Each PSF Gaussian is evaluated at the coarsest level where its σ ≥ ~1.5 px at that level. Normalized weights keep energy exact.
+1. **Pass A, global mip-pyramid halation:** 5 levels by default (the broad PSF tails need the 1/32 level at 4032 px). *[3.2]* Each PSF Gaussian is evaluated at the coarsest level where its σ, **measured in that level's own pixels**, is still ≥ **6 px** (the original ~1.5 px rule gave up to 9% of peak error near sources), **but never finer than level 1 (half resolution)**. For σ = 11.2 / 33.6 / 112 px this gives levels 1 / 2 / 4. Measured against the full-resolution FFT reference: ≤ 0.04% of peak on extended sources, ≈ 0.26% on foliage-like speckle, 3.7% on an unphysical isolated 1 px impulse (gate: ≤ 5%). Starting at level 0 reduces the impulse error to 0.18% but needs a ~110-tap blur on every full-resolution pixel on the phone; keep it as an optional high-quality or tiled mode (decision D10). Normalized weights keep energy exact.
 2. **Pass B, tiled film chain:** layer exposure, halation add (bilinear upsample from 1/2 res), log/H&D LUT, grain (G1/G2/G3), cross-talk, print/scan, output transform.
    - Tile margin is `ceil(r_max + 3σ_filter)` px (G1) or the atlas filter support (G2/G3), typically 4–16 px.
    - All randomness is a function of **global** coordinates, so the output is tile-invariant (gated in §8).
@@ -347,10 +348,11 @@ Add a new Device Profile only: larger tiles, G1 at higher N, higher-resolution a
 | D1 | Working space = linear Rec.2020, D65 (rather than ACEScg/D60, to avoid an extra adaptation step) | **Decided (v3)** |
 | D2 | Demosaic: LibRaw NDK (Option A, default) vs. GPU Malvar–He–Cutler (Option B), per device | Pending Phase 0 micro-benchmarks + M1 memory measurement |
 | D3 | Grain engine and N per device × preset | Pending Stage 1A cost model (M3) |
-| D4 | Code hosting: local git + private GitHub remote; Drive for data only | **Needs owner confirmation** |
-| D5 | Target film stocks and default virtual format | **Needs owner choice** (proposed: Portra 400-class + CineStill 800T-class, 35 mm) |
+| D4 | Code hosting: local git + GitHub remote; Drive for data only | **Decided (v3.2):** `marceloluarca/Analog-Film-Physics-Lab`, public, MIT (D9) |
+| D5 | Target film stocks and default virtual format | **Decided (owner, 2026-12-18):** Portra 400-class + CineStill 800T-class, 35 mm virtual format (36 × 24 mm) |
 | D6 | Print/scan model: scan-inversion first, print-film emulation as stretch | Decided (v3), revisit after M2 |
 | D7 | Gallery output: sRGB JPEG vs. Display P3 HEIF on Pixel | Pending M5 |
+| D10 *[3.2]* | Halation mip start level: level 1 (half resolution) by default; level 0 only as an optional high-quality or tiled mode | Decided (measured, §6.2) |
 | D8 *[3.1]* | Track 1 input source: import Google Camera HDR+ DNGs (2A′) as the primary path vs. our own Camera2 capture (2B) | Leaning to 2A′ primary, 2B for brackets and long exposures; confirm after the HDR+ vs. single-frame noise comparison (§4.1) |
 
 ---
@@ -375,14 +377,14 @@ Add a new Device Profile only: larger tiles, G1 at higher N, higher-resolution a
 
 ## 12. Immediate Checklist
 
-1. **Confirm D4 and D5** (code hosting; target stocks/virtual format).
+1. **Confirm D4 and D5** (code hosting; target stocks/virtual format). *[3.2]* Done: D4 is the GitHub repository, D5 is Portra 400-class + CineStill 800T-class on 35 mm.
 2. **Scaffold** the git repository (§2 layout) on local disk and the Drive data tree. Initialize `BENCHMARK_LOG.md` and `docs/DECISIONS.md` with D1–D7.
 3. **License review** of `kjerk/silvergrain`, the Newson et al. code and LibRaw. Record the results.
 4. **Build the diagnostics mode** of the APK (Camera2 + Vulkan probes, micro-benchmarks, thermal baseline), run it on the Pixel 6a, and schedule the Moto session.
 5. **Capture Scenes A–E** on a tripod with the lens shading map enabled, including brackets (both phones) and the night burst.
 6. **Configure `colab-mcp`**, clone the repo in Colab, mount Drive, and generate the synthetic targets (§4.4).
 7. **Start M1 and Stage 1A in parallel:** native ingest + color validation on Scene D/E, and the silvergrain audit + physical scale table + cost-model sweep.
-8. *[3.1]* When the Drive tree is scaffolded, move the two files in `pixel6a_sample/` to `raw_samples/pixel_6a/daylight/` (they are Scene A material). Then capture the missing scenes (B, B2, C, D, E) at 4:3.
+8. *[3.1]* When the Drive tree is scaffolded, move the two files in `pixel6a_sample/` to `raw_samples/pixel_6a/daylight/` (they are Scene A material). Then capture the missing scenes (B, B2, C, D, E) at 4:3. *[3.2]* Done: samples are under `raw_samples/pixel_6a/{daylight,skin_indoor,night_halation}`. Still missing: B (night street lights and brackets), B2 (burst), D (ColorChecker), E (flat field).
 
 ---
 

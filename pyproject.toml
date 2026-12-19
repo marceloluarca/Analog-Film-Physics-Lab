@@ -18,5 +18,8 @@ test = ["pytest"]
 [tool.setuptools]
 packages = ["filmlab"]
 
+[tool.setuptools.package-data]
+filmlab = ["fitted_stocks.json"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]

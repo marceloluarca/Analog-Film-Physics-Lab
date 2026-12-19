@@ -60,8 +60,9 @@ class SensitometryProfile:
     layer_matrix: tuple        # 3x3, working RGB -> R/G/B layer exposure (rows sum to 1 keeps neutrals neutral)
     curves: tuple              # (HDCurve R, G, B)
     crosstalk: tuple           # 3x3 on density above fog, rows sum to 1 keeps neutrals neutral
-    scan_contrast: float = 1.0  # overall positive contrast; 1.0 = scan gamma equals negative gamma
+    scan_contrast: float = 1.0  # overall positive contrast; 1.0 = scan gamma equals the negative's measured gamma
     scan_knee: float = 0.8
+    scan_base_subtract: bool = True   # map unexposed film (the base) to black in every channel
 
 
 def expose(rgb: np.ndarray, ev: float = 0.0) -> np.ndarray:
@@ -92,12 +93,30 @@ def gray_density(p: SensitometryProfile, luts=None) -> np.ndarray:
     return develop_density(g, p, luts)[0, 0]
 
 
-def scan_invert(D: np.ndarray, p: SensitometryProfile, d_mid: np.ndarray) -> np.ndarray:
-    """Step 7b: per-channel neutralisation at 18% gray, then invert density to a positive linear image.
-    scan gamma_c = negative gamma_c / contrast, so a straight-line region reproduces tones with gamma = contrast."""
-    scan_gamma = np.array([c.gamma for c in p.curves], np.float32) / np.float32(p.scan_contrast)
-    lin = MID_GRAY * np.power(np.float32(10.0), (D - d_mid.astype(np.float32)) / scan_gamma)
-    return soft_shoulder(lin, p.scan_knee)
+def scan_calibration(p: SensitometryProfile, luts=None):
+    """Per-channel scan neutralisation points, measured on the developed neutral axis (after cross-talk):
+    d_mid = density of an 18% gray patch, slope = its density slope per log10 exposure (the real Status M gamma, which
+    cross-talk makes different from each layer's own gamma), floor = what the inversion gives for unexposed film."""
+    luts = luts or _luts(p)
+    d_mid = gray_density(p, luts)
+    h = 0.1                                                    # +-0.1 log10 around gray
+    g = lambda s: develop_density(layer_exposure(np.full((1, 1, 3), MID_GRAY * 10.0 ** s, np.float32), p), p, luts)[0, 0]
+    slope = (g(h) - g(-h)) / (2 * h)
+    floor = MID_GRAY * np.power(10.0, -d_mid / (slope / p.scan_contrast))
+    return d_mid.astype(np.float32), slope.astype(np.float32), floor.astype(np.float32)
+
+
+def scan_invert(D: np.ndarray, p: SensitometryProfile, calib) -> np.ndarray:
+    """Step 7b: invert density to a positive linear image, neutralised per channel.
+    calib = scan_calibration(p). Gray (18%) maps to 0.18 in every channel; scan gamma = measured gamma / contrast, so the
+    straight-line region reproduces tones with gamma = contrast in every channel. With `scan_base_subtract` the film base
+    (zero density above fog, i.e. unexposed film) maps to zero in every channel, like a scanner's base/orange-mask
+    calibration; gray stays at 0.18."""
+    d_mid, slope, floor = calib
+    lin = MID_GRAY * np.power(np.float32(10.0), (D - d_mid) / (slope / np.float32(p.scan_contrast)))
+    if p.scan_base_subtract:
+        lin = MID_GRAY * (lin - floor) / (np.float32(MID_GRAY) - floor)
+    return soft_shoulder(np.maximum(lin, 0.0), p.scan_knee)
 
 
 def to_display(lin2020: np.ndarray) -> np.ndarray:
